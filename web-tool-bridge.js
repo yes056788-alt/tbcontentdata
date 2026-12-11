@@ -77,7 +77,7 @@
     'https://tbdata.aizicheng.com',
   ]);
   const TEAM_VAULT_START_AUTH_CHALLENGE_TYPE = 'TEAM_VAULT_START_AUTH_CHALLENGE';
-  const TEAM_VAULT_START_AUTH_TIMEOUT_MS = 8000;
+  const TEAM_VAULT_START_AUTH_TIMEOUT_MS = 12000;
   const TEAM_VAULT_OPERATOR_ROLES = new Set(['owner', 'admin', 'operator']);
   const ALLOWED_ORIGINS = new Set([
     'http://localhost:3400',

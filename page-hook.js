@@ -1052,11 +1052,11 @@
       // Respect the page's known pagination contract (some accounts only accept 10/20).
       const pageSize = Math.max(1, Math.min(100,
         Number(capturedCtx.contentEffectivePageSize || capturedCtx.contentPageSize) || 100));
-      const pagesPerRound = 3;
+      const pagesPerRound = 5;
       const maxPagesPerAsset = 240;
       const startedAt = Date.now();
       const deadline = startedAt + 240000;
-      const filteredDeadline = Math.min(deadline, startedAt + 15000);
+      const filteredDeadline = Math.min(deadline, startedAt + 45000);
       const assets = [
         { code: 'self', name: '自制内容' },
         { code: 'business', name: '达人合作内容' },
@@ -1925,20 +1925,37 @@
       return visibleSeedingGmvShare();
     }
 
+    function formatThirtyDayRangeFromEndDate(endDateDigits) {
+      const clean = String(endDateDigits || '').replace(/\D/g, '');
+      if (clean.length !== 8) return '';
+      const year = Number(clean.slice(0, 4));
+      const month = Number(clean.slice(4, 6));
+      const day = Number(clean.slice(6, 8));
+      const end = new Date(Date.UTC(year, month - 1, day));
+      if (!Number.isFinite(end.getTime())) return '';
+      const start = new Date(end.getTime() - 29 * 86400000);
+      const fmt = (date) => (
+        String(date.getUTCFullYear()) + '.' +
+        String(date.getUTCMonth() + 1).padStart(2, '0') + '.' +
+        String(date.getUTCDate()).padStart(2, '0')
+      );
+      return fmt(start) + ' - ' + fmt(end);
+    }
+
     async function selectPeriod(period) {
       if (selectedPeriod() === period) {
         if (period === '30日' && periodFromDateRangeText(selectedDateRange()) !== '30日') {
           const rangeWaitStart = Date.now();
-          while (Date.now() - rangeWaitStart < 4000 && periodFromDateRangeText(selectedDateRange()) !== '30日') {
-            await channelSleep(200);
+          while (Date.now() - rangeWaitStart < 10000 && periodFromDateRangeText(selectedDateRange()) !== '30日') {
+            await channelSleep(250);
           }
         }
         return;
       }
       let control = periodControl(period);
       const waitStartedAt = Date.now();
-      while (!control && Date.now() - waitStartedAt < 6000) {
-        await channelSleep(200);
+      while (!control && Date.now() - waitStartedAt < 25000) {
+        await channelSleep(250);
         if (selectedPeriod() === period) return;
         control = periodControl(period);
       }
@@ -1954,9 +1971,9 @@
       clickOnce(control);
       const startedAt = Date.now();
       let retried = false;
-      while (Date.now() - startedAt < 8000 && selectedPeriod() !== period) {
-        await channelSleep(180);
-        if (!retried && Date.now() - startedAt >= 2000) {
+      while (Date.now() - startedAt < 10000 && selectedPeriod() !== period) {
+        await channelSleep(200);
+        if (!retried && Date.now() - startedAt >= 2500) {
           retried = true;
           const fresh = periodControl(period) || control;
           clickOnce(fresh);
@@ -1967,8 +1984,8 @@
       }
       if (period === '30日') {
         const rangeWaitStart = Date.now();
-        while (Date.now() - rangeWaitStart < 5000 && periodFromDateRangeText(selectedDateRange()) !== '30日') {
-          await channelSleep(200);
+        while (Date.now() - rangeWaitStart < 12000 && periodFromDateRangeText(selectedDateRange()) !== '30日') {
+          await channelSleep(250);
         }
       }
       // 周期变化会刷新整组指标，等待页面请求稳定后再逐个切换渠道。
@@ -2048,8 +2065,12 @@
 
     function isSeedingGmvShareIdentity(value) {
       const normalized = String(value || '').toLowerCase().replace(/[\s_\-.：:]/g, '');
-      const isSeedingAmount = normalized.includes('payamtzc') || normalized.includes('种草成交金额');
-      const isShare = /(share|ratio|rate|percent|pct|proportion|占全店|占比)/.test(normalized);
+      const isSeedingAmount = normalized.includes('payamtzc') ||
+        normalized.includes('zcpayamt') ||
+        normalized.includes('seedingamt') ||
+        normalized.includes('seedinggmv') ||
+        normalized.includes('种草成交金额');
+      const isShare = /(share|ratio|rate|percent|pct|proportion|shoprate|shopratio|fullshop|占全店|占比)/.test(normalized);
       return isSeedingAmount && isShare;
     }
 
@@ -2679,7 +2700,9 @@
           let supplyRange = null;
           // 展示口径取页面已确认的30天实际区间；接口中的 stat_date 可能是最新产出日。
           let diagnosisDateRange = selectedDateRange();
-          let capturedAllChannelShare = selectedChannel() === '全部' ? visibleSeedingGmvShare() : null;
+          let capturedAllChannelShare = selectedChannel() === '全部'
+            ? await waitForVisibleSeedingGmvShare(8000)
+            : null;
           for (let index = 0; index < CHANNEL_DIAGNOSIS_LIST.length; index += 1) {
             const channel = CHANNEL_DIAGNOSIS_LIST[index];
             window.postMessage({
@@ -2692,7 +2715,7 @@
             const channelResult = await captureChannelMetrics(channel);
             rows.push.apply(rows, channelResult.rows);
             if (channel === '全部' && !Number.isFinite(capturedAllChannelShare)) {
-              const domShare = await waitForVisibleSeedingGmvShare(2500);
+              const domShare = await waitForVisibleSeedingGmvShare(5000);
               if (Number.isFinite(domShare)) capturedAllChannelShare = domShare;
             }
             if (channelResult.dateRange && (
@@ -2706,7 +2729,12 @@
           }
           if (periodFromDateRangeText(diagnosisDateRange) !== '30日') {
             const latestRange = selectedDateRange();
-            if (periodFromDateRangeText(latestRange) === '30日') diagnosisDateRange = latestRange;
+            if (periodFromDateRangeText(latestRange) === '30日') {
+              diagnosisDateRange = latestRange;
+            } else if (supplyRange && supplyRange.endDate) {
+              const derivedRange = formatThirtyDayRangeFromEndDate(supplyRange.endDate);
+              if (derivedRange) diagnosisDateRange = derivedRange;
+            }
           }
           const supplyByAsset = await fetchSupplyMetrics(supplyRange);
           rows.forEach(row => {
@@ -2720,7 +2748,7 @@
             ? overallRow.seedingGmvShare
             : (Number.isFinite(capturedAllChannelShare)
               ? capturedAllChannelShare
-              : await waitForVisibleSeedingGmvShare(5000));
+              : await waitForVisibleSeedingGmvShare(10000));
           if (overallRow && Number.isFinite(seedingGmvShare)) {
             overallRow.seedingGmvShare = seedingGmvShare;
           }

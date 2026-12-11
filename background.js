@@ -1741,7 +1741,7 @@ async function analyzeCommentMonitorSemantics(comments) {
 const TEAM_VAULT_START_AUTH_CHALLENGE_TYPE = 'TEAM_VAULT_START_AUTH_CHALLENGE';
 const TEAM_VAULT_SCOPE_ID = 'team:https://tbdata.aizicheng.com';
 const LOCAL_VAULT_SCOPE_ID = 'local:tbcontentdata';
-const TEAM_VAULT_START_AUTH_TIMEOUT_MS = 10000;
+const TEAM_VAULT_START_AUTH_TIMEOUT_MS = 15000;
 const TEAM_VAULT_START_AUTH_MAX_AGE_MS = 5000;
 
 function webToolSenderOrigin(sender) {
@@ -1760,13 +1760,7 @@ function freshVaultAuthorizationNonce() {
     '-' + Math.random().toString(36).slice(2);
 }
 
-function requestFreshTeamVaultAuthorization(sender, expectedVaultScopeId) {
-  const tabId = Number(sender && sender.tab && sender.tab.id);
-  const frameId = Number(sender && sender.frameId || 0);
-  const documentId = String(sender && sender.documentId || '');
-  if (!Number.isInteger(tabId) || tabId < 0 || !Number.isInteger(frameId) || frameId !== 0) {
-    return Promise.reject(new Error('无法确认团队页面授权状态。'));
-  }
+function sendTeamVaultAuthChallengeToTarget(tabId, targetOptions, expectedVaultScopeId) {
   const nonce = freshVaultAuthorizationNonce();
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1777,17 +1771,21 @@ function requestFreshTeamVaultAuthorization(sender, expectedVaultScopeId) {
       callback(value);
     };
     const timer = setTimeout(() => {
-      finish(reject, new Error('团队登录状态确认超时。'));
+      const error = new Error('团队登录状态确认超时。');
+      error.transient = true;
+      finish(reject, error);
     }, TEAM_VAULT_START_AUTH_TIMEOUT_MS);
     try {
       chrome.tabs.sendMessage(tabId, {
         type: TEAM_VAULT_START_AUTH_CHALLENGE_TYPE,
         nonce,
         vaultScopeId: expectedVaultScopeId,
-      }, documentId ? { documentId } : { frameId }, (response) => {
+      }, targetOptions, (response) => {
         const runtimeError = chrome.runtime.lastError;
         if (runtimeError) {
-          finish(reject, new Error(runtimeError.message || '团队页面未响应授权确认。'));
+          const error = new Error(runtimeError.message || '团队页面未响应授权确认。');
+          error.missingTarget = true;
+          finish(reject, error);
           return;
         }
         const checkedAt = Number(response && response.checkedAt);
@@ -1805,6 +1803,57 @@ function requestFreshTeamVaultAuthorization(sender, expectedVaultScopeId) {
       finish(reject, error);
     }
   });
+}
+
+async function requestFreshTeamVaultAuthorization(sender, expectedVaultScopeId) {
+  const tabId = Number(sender && sender.tab && sender.tab.id);
+  const frameId = Number(sender && sender.frameId || 0);
+  const documentId = String(sender && sender.documentId || '');
+  if (!Number.isInteger(tabId) || tabId < 0 || !Number.isInteger(frameId) || frameId !== 0) {
+    throw new Error('无法确认团队页面授权状态。');
+  }
+  try {
+    return await sendTeamVaultAuthChallengeToTarget(
+      tabId,
+      documentId ? { documentId } : { frameId },
+      expectedVaultScopeId
+    );
+  } catch (primaryError) {
+    if (!primaryError || (!primaryError.missingTarget && !primaryError.transient) ||
+        !chrome.tabs || typeof chrome.tabs.query !== 'function') {
+      throw primaryError;
+    }
+    let fallbackTabs = [];
+    try {
+      fallbackTabs = await chrome.tabs.query({ url: ['https://tbdata.aizicheng.com/*'] }) || [];
+    } catch (queryError) {
+      throw primaryError;
+    }
+    const candidates = fallbackTabs.filter((tab) => {
+      if (!tab || !Number.isInteger(tab.id) || tab.id < 0) return false;
+      try {
+        const parsed = new URL(String(tab.url || ''));
+        return parsed.origin === 'https://tbdata.aizicheng.com' &&
+          !['/login', '/login/'].includes(parsed.pathname);
+      } catch (error) {
+        return false;
+      }
+    });
+    for (const candidate of candidates) {
+      try {
+        return await sendTeamVaultAuthChallengeToTarget(
+          candidate.id,
+          { frameId: 0 },
+          expectedVaultScopeId
+        );
+      } catch (fallbackError) {
+        if (!fallbackError || (!fallbackError.missingTarget && !fallbackError.transient)) {
+          throw fallbackError;
+        }
+      }
+    }
+    throw primaryError;
+  }
 }
 
 async function enforceFreshVaultTaskAuthorization(message, sender, expectedVaultScopeId) {
@@ -3293,8 +3342,10 @@ async function runGuangheCollectorOnTab(tabId, source, options) {
   const selfRow = snapshot && Array.isArray(snapshot.rows)
     ? snapshot.rows.find((row) => row.channel === '全部' && row.assetCode === 'self')
     : null;
-  if (!snapshot || snapshot.seedingGmvShare === null || snapshot.seedingGmvShare === undefined ||
-      snapshot.seedingGmvShare === '' || !Number.isFinite(Number(snapshot.seedingGmvShare))) {
+  const requireSeedingGmvShare = request.metricsOnly === true;
+  if (!snapshot || (requireSeedingGmvShare && (
+      snapshot.seedingGmvShare === null || snapshot.seedingGmvShare === undefined ||
+      snapshot.seedingGmvShare === '' || !Number.isFinite(Number(snapshot.seedingGmvShare))))) {
     throw new Error('光合已读取内容供给，但未找到30日“种草成交金额占比”。');
   }
   if (!selfRow || !Number.isFinite(Number(selfRow.publishedContents)) ||
