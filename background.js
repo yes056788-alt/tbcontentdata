@@ -3257,7 +3257,10 @@ async function waitForGuangheCollectorReady(tabId, frameId, timeoutMs, signal) {
       const results = await chrome.scripting.executeScript({
         target: { tabId, frameIds: [Number(frameId)] },
         world: 'MAIN',
-        func: () => typeof window.__ghFetchChannelDiagnosis === 'function',
+        func: () => Boolean(
+          window.__tbcdGhHook &&
+          typeof window.__tbcdGhHook.fetchChannelDiagnosis === 'function'
+        ),
       });
       if (results && results[0] && results[0].result === true) return true;
     } catch (error) {
@@ -3356,7 +3359,7 @@ async function runGuangheCollectorOnTab(tabId, source, options) {
     ]);
     const collectorReady = await waitForGuangheCollectorReady(tabId, 0, 32000, signal);
     if (!collectorReady) throw new Error('光合资产总览接口未在页面中完成初始化。');
-    response = await sendTabMessageWithRetry(tabId, request, 150000, undefined, signal);
+    response = await sendTabMessageWithRetry(tabId, request, 150000, { frameId: 0 }, signal);
   }
   if (!response || !response.ok) throw new Error(response && response.message || '光合取数失败。');
   const stored = await chrome.storage.local.get('gh_channel_snapshot');
@@ -3466,16 +3469,16 @@ async function findGuangheAutomaticSyncFrame(tabId, preferredFrameId) {
               /^(\u8fd1\s*30\s*\u5929(?:\u7684)?\u4f5c\u54c1|\u6240\u6709\u4f5c\u54c1|\u5168\u90e8\u4f5c\u54c1)$/.test(
                 String(element.textContent || '').trim()
               ));
+          const tbcdHook = window.__tbcdGhHook;
           return {
             ready: !permissionDenied &&
-              window.__ghPageHookProtocol === 2 &&
-              typeof window.__ghFetchAllContent === 'function' &&
+              Boolean(tbcdHook && tbcdHook.protocol === 2 && typeof tbcdHook.fetchAllContent === 'function') &&
               Boolean(document.querySelector('[class*="searchBtn"]')) &&
               (directWorkRoute || workScopeVisible),
             permissionDenied,
-            hookPresent: Boolean(window.__ghPageHookV2250) ||
-              typeof window.__ghFetchAllContent === 'function',
-            hookProtocol: Number(window.__ghPageHookProtocol) || 0,
+            hookPresent: Boolean(window.__tbcdGhPageHookV1) ||
+              Boolean(tbcdHook && typeof tbcdHook.fetchAllContent === 'function'),
+            hookProtocol: Number(tbcdHook && tbcdHook.protocol || window.__tbcdGhPageHookProtocol) || 0,
             href: location.href,
           };
         },

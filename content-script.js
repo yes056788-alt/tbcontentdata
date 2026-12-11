@@ -7,7 +7,8 @@
   const IS_GUANGHE_DATA_PAGE = location.hostname === 'web.taobao.com' &&
     location.pathname.includes('/s-guanghe-creator/asset-overview');
   if (!IS_GUANGHE_HOST && !IS_SYCM_CONTENT_MIRROR && !IS_GUANGHE_SETTINGS_APP && !IS_GUANGHE_DATA_PAGE) return;
-  if (window.__ghContentScriptV2250) return;
+  if (window.__tbcdGhContentScriptV1) return;
+  window.__tbcdGhContentScriptV1 = true;
   window.__ghContentScriptV2250 = true;
 
   const TAG = '[光合分析]';
@@ -59,6 +60,8 @@
   let channelDiagnosisRunning = false;
   let channelDiagnosisTimeout = null;
   let channelDiagnosisSnapshotKey = '';
+  let channelDiagnosisRequestId = '';
+  let channelDiagnosisRequestSeq = 0;
   let channelDiagnosisSilent = false;
   let channelDiagnosisMetricsOnly = false;
   const channelDiagnosisWaiters = new Set();
@@ -255,7 +258,8 @@
       return;
     }
 
-    if (type === 'GH_CHANNEL_DIAGNOSIS_PROGRESS') {
+    if (type === 'TBCD_GH_CHANNEL_DIAGNOSIS_PROGRESS') {
+      if (channelDiagnosisRequestId && event.data.requestId && event.data.requestId !== channelDiagnosisRequestId) return;
       const button = document.getElementById('gh-channel-trigger-btn');
       if (button) {
         button.disabled = true;
@@ -266,10 +270,13 @@
       return;
     }
 
-    if (type === 'GH_CHANNEL_DIAGNOSIS_DATA') {
+    if (type === 'TBCD_GH_CHANNEL_DIAGNOSIS_DATA') {
+      if (event.data.source !== 'tbcd-gh-v1') return;
+      if (channelDiagnosisRequestId && event.data.requestId !== channelDiagnosisRequestId) return;
       if (channelDiagnosisTimeout) clearTimeout(channelDiagnosisTimeout);
       channelDiagnosisTimeout = null;
       channelDiagnosisRunning = false;
+      channelDiagnosisRequestId = '';
       const button = document.getElementById('gh-channel-trigger-btn');
       if (button) {
         button.disabled = false;
@@ -309,10 +316,13 @@
       return;
     }
 
-    if (type === 'GH_CHANNEL_DIAGNOSIS_ERROR') {
+    if (type === 'TBCD_GH_CHANNEL_DIAGNOSIS_ERROR') {
+      if (event.data.source !== 'tbcd-gh-v1') return;
+      if (channelDiagnosisRequestId && event.data.requestId !== channelDiagnosisRequestId) return;
       if (channelDiagnosisTimeout) clearTimeout(channelDiagnosisTimeout);
       channelDiagnosisTimeout = null;
       channelDiagnosisRunning = false;
+      channelDiagnosisRequestId = '';
       const button = document.getElementById('gh-channel-trigger-btn');
       if (button) {
         button.disabled = false;
@@ -456,7 +466,8 @@
 
       const onPageMessage = (event) => {
         if (event.source !== window || !event.data || event.data.requestId !== requestId) return;
-        if (event.data.type === 'GH_FULL_CONTENT_SYNC_PROGRESS') {
+        if (event.data.source !== 'tbcd-gh-v1') return;
+        if (event.data.type === 'TBCD_GH_FULL_CONTENT_SYNC_PROGRESS') {
           started = true;
           if (requestTimer) {
             window.clearInterval(requestTimer);
@@ -464,14 +475,14 @@
           }
           return;
         }
-        if (event.data.type === 'GH_FULL_CONTENT_SYNC_ERROR') {
+        if (event.data.type === 'TBCD_GH_FULL_CONTENT_SYNC_ERROR') {
           cleanup();
           const error = new Error(event.data.message || '光合作品全量同步失败。');
           error.code = String(event.data.code || 'GUANGHE_SYNC_FAILED');
           reject(error);
           return;
         }
-        if (event.data.type !== 'GH_FULL_CONTENT_SYNC_DATA') return;
+        if (event.data.type !== 'TBCD_GH_FULL_CONTENT_SYNC_DATA') return;
         cleanup();
         persistAutomaticContentSync(event.data.rows, event.data.dataContext).then(resolve, reject);
       };
@@ -479,7 +490,8 @@
       const requestPageSync = () => {
         if (started) return;
         window.postMessage({
-          type: 'GH_FETCH_ALL_CONTENT_REQUEST',
+          type: 'TBCD_GH_FETCH_ALL_CONTENT_REQUEST',
+          source: 'tbcd-gh-v1',
           requestId,
           targetVideoGroups,
           visibleFilters: collectVisibleFilters(),
@@ -1693,12 +1705,16 @@
 
   function channelStartFetch(button, visibleFilters, snapshotKey) {
     channelDiagnosisSnapshotKey = snapshotKey;
+    channelDiagnosisRequestId = 'tbcd-gh-chan-' + Date.now() + '-' + (++channelDiagnosisRequestSeq);
+    const activeRequestId = channelDiagnosisRequestId;
     if (button) button.textContent = '正在连接接口…';
     if (channelDiagnosisTimeout) clearTimeout(channelDiagnosisTimeout);
     channelDiagnosisTimeout = setTimeout(() => {
+      if (channelDiagnosisRequestId !== activeRequestId) return;
       channelDiagnosisTimeout = null;
       channelDiagnosisRunning = false;
       channelDiagnosisSnapshotKey = '';
+      channelDiagnosisRequestId = '';
       if (button) {
         button.disabled = false;
         button.textContent = '渠道诊断';
@@ -1716,7 +1732,9 @@
       }
     }, 110000);
     window.postMessage({
-      type: 'GH_CHANNEL_DIAGNOSIS_REQUEST',
+      type: 'TBCD_GH_CHANNEL_DIAGNOSIS_REQUEST',
+      source: 'tbcd-gh-v1',
+      requestId: activeRequestId,
       channels: GH_CHANNELS,
       metricsOnly: channelDiagnosisMetricsOnly,
       visibleFilters,
@@ -1836,7 +1854,8 @@
               return;
             }
             const snapshot = data && data.gh_channel_snapshot;
-            if (snapshot && snapshot.key === snapshotKey && isComplete(snapshot)) {
+            if (snapshot && snapshot.key === snapshotKey &&
+                Number(snapshot.ts) >= startedAt && isComplete(snapshot)) {
               finish({ ok: true, snapshot });
             }
           });

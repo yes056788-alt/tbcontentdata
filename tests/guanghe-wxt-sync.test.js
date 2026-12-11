@@ -564,10 +564,10 @@ assert.match(wxt, /const guanghePartial = Boolean/);
 assert.match(wxt, /partial: guanghePartial/);
 assert.ok(wxt.includes('光合未匹配到万相台视频'));
 assert.match(pageHook, /const PAGE_HOOK_PROTOCOL = 2/);
-assert.match(background, /window\.__ghPageHookProtocol === 2/);
+assert.match(background, /tbcdHook\.protocol === 2/);
 const channelBlock = sourceBetween(
   pageHook,
-  'window.__ghFetchChannelDiagnosis = async function',
+  'async function ghFetchChannelDiagnosisImpl',
   'let contentWorkflowLease = null;'
 );
 assert.match(channelBlock, /acquireContentWorkflow\('channel-diagnosis'/);

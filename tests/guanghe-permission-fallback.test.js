@@ -32,7 +32,7 @@ assert.match(background, /GUANGHE_FRAME_PERMISSION_MISSING/);
 assert.match(background, /frameIds: \[frame\.frameId\]/);
 assert.match(background, /settingsRecovery && role === 'settings'/);
 assert.match(background, /preferredFrameId: readyFrame\.frameId/);
-assert.match(background, /typeof window\.__ghFetchChannelDiagnosis === 'function'/);
+assert.match(background, /window\.__tbcdGhHook\.fetchChannelDiagnosis === 'function'/);
 assert.match(fallbackFlow, /clickGuangheMenuItem\(tabId, '内容数据', 15000, 'menu', '资产总览'\)/);
 assert.match(fallbackFlow, /clickGuangheMenuItem\(tabId, '资产总览', 15000\)/);
 assert.match(fallbackFlow, /waitForGuangheAssetOverview\(tabId, 30000\)/);

@@ -8,13 +8,11 @@
     location.pathname.includes('/s-guanghe-creator/asset-overview');
   if (!isGuangheHost && !isSycmContentMirror && !isGuangheSettingsApp && !isGuangheDataPage) return;
   const PAGE_HOOK_PROTOCOL = 2;
-  if (window.__ghPageHookProtocol === PAGE_HOOK_PROTOCOL &&
-      (window.__ghPageHookV2250 || typeof window.__ghFetchChannelDiagnosis === 'function')) {
+  if (window.__tbcdGhPageHookProtocol === PAGE_HOOK_PROTOCOL && window.__tbcdGhPageHookV1) {
     return;
   }
-  // An older MAIN-world hook cannot be safely stacked because it owns page listeners and MTop wrappers.
-  // The background probe will reject it and reload this same tab/document route once.
-  if (window.__ghPageHookV2250 || typeof window.__ghFetchChannelDiagnosis === 'function') return;
+  window.__tbcdGhPageHookProtocol = PAGE_HOOK_PROTOCOL;
+  window.__tbcdGhPageHookV1 = true;
   window.__ghPageHookProtocol = PAGE_HOOK_PROTOCOL;
   window.__ghPageHookV2250 = true;
 
@@ -2440,8 +2438,12 @@
     async function fetchBusinessDefenseMetrics(opts) {
       const originalChannel = selectedChannel() || '全部';
       const originalPeriod = selectedPeriod();
+      const requestId = String(opts && opts.requestId || '');
+      const eventPrefix = opts && opts.isolatedChannel ? 'TBCD_GH_CHANNEL_DIAGNOSIS_' : 'GH_CHANNEL_DIAGNOSIS_';
       window.postMessage({
-        type: 'GH_CHANNEL_DIAGNOSIS_PROGRESS',
+        type: eventPrefix + 'PROGRESS',
+        source: 'tbcd-gh-v1',
+        requestId,
         channel: '30日指标',
         index: 1,
         total: 2,
@@ -2462,6 +2464,9 @@
               Number.isFinite(overallRow.seedingGmvShare)) {
             seedingGmvShare = overallRow.seedingGmvShare;
           }
+          if (!Number.isFinite(seedingGmvShare)) {
+            seedingGmvShare = await waitForVisibleSeedingGmvShare(5000);
+          }
           if (!diagnosisDateRange && channelResult.dateRange) {
             diagnosisDateRange = channelResult.dateRange;
           }
@@ -2475,7 +2480,9 @@
           throw new Error('未找到光合30日“种草成交金额占比”。');
         }
         window.postMessage({
-          type: 'GH_CHANNEL_DIAGNOSIS_PROGRESS',
+          type: eventPrefix + 'PROGRESS',
+          source: 'tbcd-gh-v1',
+          requestId,
           channel: '自制内容供给',
           index: 2,
           total: 2,
@@ -2492,7 +2499,9 @@
         await restoreChannel(originalChannel);
         if (originalPeriod && originalPeriod !== '30日') await selectPeriod(originalPeriod);
         window.postMessage({
-          type: 'GH_CHANNEL_DIAGNOSIS_DATA',
+          type: eventPrefix + 'DATA',
+          source: 'tbcd-gh-v1',
+          requestId,
           metricsOnly: true,
           rows,
           seedingGmvShare,
@@ -2506,7 +2515,9 @@
           try { await selectPeriod(originalPeriod); } catch (restoreError) {}
         }
         window.postMessage({
-          type: 'GH_CHANNEL_DIAGNOSIS_ERROR',
+          type: eventPrefix + 'ERROR',
+          source: 'tbcd-gh-v1',
+          requestId,
           metricsOnly: true,
           message: error && error.message ? error.message : String(error),
         }, '*');
@@ -2740,13 +2751,17 @@
       });
     }
 
-    window.__ghFetchChannelDiagnosis = async function (opts) {
+    async function ghFetchChannelDiagnosisImpl(opts) {
+      const requestId = String(opts && opts.requestId || '');
+      const eventPrefix = opts && opts.isolatedChannel ? 'TBCD_GH_CHANNEL_DIAGNOSIS_' : 'GH_CHANNEL_DIAGNOSIS_';
       let releaseContentWorkflow = null;
       try {
         releaseContentWorkflow = await acquireContentWorkflow('channel-diagnosis', 0);
       } catch (error) {
         window.postMessage({
-          type: 'GH_CHANNEL_DIAGNOSIS_ERROR',
+          type: eventPrefix + 'ERROR',
+          source: 'tbcd-gh-v1',
+          requestId,
           message: error && error.message ? error.message : String(error),
         }, '*');
         return;
@@ -2758,7 +2773,14 @@
         }
         const originalChannel = selectedChannel() || '全部';
         const originalPeriod = selectedPeriod();
-        window.postMessage({ type: 'GH_CHANNEL_DIAGNOSIS_PROGRESS', channel: '', index: 0, total: CHANNEL_DIAGNOSIS_LIST.length }, '*');
+        window.postMessage({
+          type: eventPrefix + 'PROGRESS',
+          source: 'tbcd-gh-v1',
+          requestId,
+          channel: '',
+          index: 0,
+          total: CHANNEL_DIAGNOSIS_LIST.length,
+        }, '*');
         try {
           await selectPeriod('30日');
           const rows = [];
@@ -2771,7 +2793,9 @@
           for (let index = 0; index < CHANNEL_DIAGNOSIS_LIST.length; index += 1) {
             const channel = CHANNEL_DIAGNOSIS_LIST[index];
             window.postMessage({
-              type: 'GH_CHANNEL_DIAGNOSIS_PROGRESS',
+              type: eventPrefix + 'PROGRESS',
+              source: 'tbcd-gh-v1',
+              requestId,
               channel,
               index: index + 1,
               total: CHANNEL_DIAGNOSIS_LIST.length,
@@ -2806,6 +2830,7 @@
             if (row.channel !== '全部' || !supplyByAsset[row.assetCode]) return;
             Object.assign(row, supplyByAsset[row.assetCode]);
           });
+          if (selectedPeriod() !== '30日') await selectPeriod('30日');
           await restoreChannel('全部');
           await channelSleep(700);
           const overallRow = rows.find(row => row.channel === '全部' && row.assetCode === 'all');
@@ -2827,7 +2852,9 @@
           await restoreChannel(originalChannel);
           if (originalPeriod && originalPeriod !== '30日') await selectPeriod(originalPeriod);
           window.postMessage({
-            type: 'GH_CHANNEL_DIAGNOSIS_DATA',
+            type: eventPrefix + 'DATA',
+            source: 'tbcd-gh-v1',
+            requestId,
             rows,
             seedingGmvShare,
             filterContext: Object.assign({}, (opts && opts.visibleFilters) || {}, {
@@ -2840,13 +2867,18 @@
             try { await selectPeriod(originalPeriod); } catch (restoreError) {}
           }
           window.postMessage({
-            type: 'GH_CHANNEL_DIAGNOSIS_ERROR',
+            type: eventPrefix + 'ERROR',
+            source: 'tbcd-gh-v1',
+            requestId,
             message: error && error.message ? error.message : String(error),
           }, '*');
         }
       } finally {
         if (releaseContentWorkflow) releaseContentWorkflow();
       }
+    }
+    window.__ghFetchChannelDiagnosis = async function (opts) {
+      return ghFetchChannelDiagnosisImpl(opts);
     };
 
     let contentWorkflowLease = null;
@@ -2944,15 +2976,17 @@
     };
 
     const fullContentSyncRequests = new Set();
-    window.__ghFetchAllContent = async function (opts) {
+    async function ghFetchAllContentImpl(opts) {
       const requestId = String(opts && opts.requestId || '');
+      const eventPrefix = opts && opts.isolatedChannel ? 'TBCD_GH_FULL_CONTENT_SYNC_' : 'GH_FULL_CONTENT_SYNC_';
       const targetVideoGroups = normalizeContentTargetGroups(
         opts && (opts.targetVideoGroups || opts.targetVideoIds)
       );
       if (!requestId || fullContentSyncRequests.has(requestId)) return;
       fullContentSyncRequests.add(requestId);
       window.postMessage({
-        type: 'GH_FULL_CONTENT_SYNC_PROGRESS',
+        type: eventPrefix + 'PROGRESS',
+        source: 'tbcd-gh-v1',
         requestId,
         loaded: 0,
         batch: 0,
@@ -2980,7 +3014,8 @@
             : '自制内容、达人合作内容（已排除其他用户内容）',
         });
         window.postMessage({
-          type: 'GH_FULL_CONTENT_SYNC_DATA',
+          type: eventPrefix + 'DATA',
+          source: 'tbcd-gh-v1',
           requestId,
           rows: syncResult.rows,
           dataContext: {
@@ -3020,7 +3055,8 @@
         }, '*');
       } catch (error) {
         window.postMessage({
-          type: 'GH_FULL_CONTENT_SYNC_ERROR',
+          type: eventPrefix + 'ERROR',
+          source: 'tbcd-gh-v1',
           requestId,
           code: String(error && error.code || 'GUANGHE_SYNC_FAILED'),
           message: error && error.message ? error.message : String(error),
@@ -3029,6 +3065,9 @@
         if (releaseContentWorkflow) releaseContentWorkflow();
         fullContentSyncRequests.delete(requestId);
       }
+    }
+    window.__ghFetchAllContent = async function (opts) {
+      return ghFetchAllContentImpl(opts);
     };
 
     // 加载更多：复用已缓存的条件，只抓指定视角的后续页
@@ -3071,6 +3110,12 @@
     };
 
 
+    window.__tbcdGhHook = {
+      protocol: PAGE_HOOK_PROTOCOL,
+      fetchChannelDiagnosis: ghFetchChannelDiagnosisImpl,
+      fetchAllContent: ghFetchAllContentImpl,
+    };
+
     // 监听来自 content-script（ISOLATED world）的触发请求
     window.addEventListener('message', (event) => {
       if (event.source !== window) return;
@@ -3090,15 +3135,20 @@
           pageCount: event.data.pageCount || 3,
         });
       }
-      if (event.data && event.data.type === 'GH_FETCH_ALL_CONTENT_REQUEST') {
-        window.__ghFetchAllContent({
+      if (event.data && (event.data.type === 'TBCD_GH_FETCH_ALL_CONTENT_REQUEST' || event.data.type === 'GH_FETCH_ALL_CONTENT_REQUEST')) {
+        if (event.data.type === 'GH_FETCH_ALL_CONTENT_REQUEST' && event.data.source === 'tbcd-gh-v1') return;
+        ghFetchAllContentImpl({
+          isolatedChannel: event.data.type === 'TBCD_GH_FETCH_ALL_CONTENT_REQUEST',
           requestId: event.data.requestId,
           targetVideoGroups: event.data.targetVideoGroups || event.data.targetVideoIds || [],
           visibleFilters: event.data.visibleFilters || {},
         });
       }
-      if (event.data && event.data.type === 'GH_CHANNEL_DIAGNOSIS_REQUEST') {
-        window.__ghFetchChannelDiagnosis({
+      if (event.data && (event.data.type === 'TBCD_GH_CHANNEL_DIAGNOSIS_REQUEST' || event.data.type === 'GH_CHANNEL_DIAGNOSIS_REQUEST')) {
+        if (event.data.type === 'GH_CHANNEL_DIAGNOSIS_REQUEST' && event.data.source === 'tbcd-gh-v1') return;
+        ghFetchChannelDiagnosisImpl({
+          isolatedChannel: event.data.type === 'TBCD_GH_CHANNEL_DIAGNOSIS_REQUEST',
+          requestId: event.data.requestId || '',
           metricsOnly: event.data.metricsOnly === true,
           visibleFilters: event.data.visibleFilters || {},
         });

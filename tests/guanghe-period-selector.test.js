@@ -231,3 +231,18 @@ test('selectPeriod fails fast with permission denied when redirected to sonToCre
   await assert.rejects(() => helpers.selectPeriod('30日'), /无运营权限/);
   assert.ok(Date.now() - startedAt < 500, 'should fail immediately instead of waiting 25s');
 });
+
+test('guanghe protocol uses isolated TBCD channel and ignores foreign extension messages', () => {
+  const pageHook = fs.readFileSync(path.join(ROOT, 'page-hook.js'), 'utf8');
+  const contentScript = fs.readFileSync(path.join(ROOT, 'content-script.js'), 'utf8');
+  const background = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  assert.match(pageHook, /window\.__tbcdGhPageHookProtocol === PAGE_HOOK_PROTOCOL && window\.__tbcdGhPageHookV1/);
+  assert.match(pageHook, /window\.__tbcdGhHook = \{/);
+  assert.match(pageHook, /TBCD_GH_CHANNEL_DIAGNOSIS_REQUEST/);
+  assert.match(pageHook, /TBCD_GH_FETCH_ALL_CONTENT_REQUEST/);
+  assert.match(contentScript, /type:\s*'TBCD_GH_CHANNEL_DIAGNOSIS_REQUEST'/);
+  assert.match(contentScript, /type === 'TBCD_GH_CHANNEL_DIAGNOSIS_DATA'/);
+  assert.match(contentScript, /event\.data\.source !== 'tbcd-gh-v1'/);
+  assert.match(contentScript, /Number\(snapshot\.ts\) >= startedAt/);
+  assert.match(background, /sendTabMessageWithRetry\(tabId,\s*request,\s*150000,\s*\{\s*frameId:\s*0\s*\},\s*signal\)/);
+});
