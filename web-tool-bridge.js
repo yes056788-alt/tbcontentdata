@@ -31,6 +31,7 @@
     'xhsImmediateLogoutV1',
     'xhsReportClassificationSettingsV1',
     'commentMonitor',
+    'dmpRuleAssetsV1',
   ];
   const ACCOUNT_VAULT_KEY = 'taobaoAccountVaultV1';
   const ACCOUNT_VAULT_SCOPE_KEY = 'taobaoAccountVaultScopeV1';
@@ -63,6 +64,7 @@
     'gh_channel_snapshot',
     'wxtBusinessDefenseReportV1',
     'dmpPortraitSnapshotV1',
+    'dmpCategoryCatalogV1',
     'businessDefenseManualInputsV1',
     'businessDefenseAutoCollectStatusV1',
     'taobaoContentDiagnosisReportStatusV1',
@@ -108,6 +110,7 @@
     'gh_channel_snapshot',
     'wxtBusinessDefenseReportV1',
     'dmpPortraitSnapshotV1',
+    'dmpCategoryCatalogV1',
     'businessDefenseManualInputsV1',
     'businessDefenseAutoCollectStatusV1',
     'taobaoContentDiagnosisReportStatusV1',
@@ -126,6 +129,7 @@
     'gh_channel_snapshot',
     'wxtBusinessDefenseReportV1',
     'dmpPortraitSnapshotV1',
+    'dmpCategoryCatalogV1',
     'businessDefenseManualInputsV1',
     'businessDefenseAutoCollectStatusV1',
     'taobaoContentDiagnosisReportStatusV1',
@@ -980,6 +984,17 @@
     });
   }
 
+  function sanitizeStoreDmpCategory(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const catValue = cleanText(value.value, 64);
+    const catName = cleanText(value.name, 160);
+    if (!catValue && !catName) return null;
+    return {
+      value: catValue,
+      name: catName,
+    };
+  }
+
   function sanitizeProjectDirectory(value) {
     const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
     const groupIds = new Set();
@@ -999,13 +1014,14 @@
       if (!id || !name || storeIds.has(id)) return null;
       storeIds.add(id);
       const classification = sanitizeStoreClassification(item.classification);
+      const dmpCategory = sanitizeStoreDmpCategory(item.dmpCategory);
       return Object.assign({
         id,
         name,
         groupId: groupIds.has(item.groupId) ? item.groupId : '',
         createdAt: cleanText(item.createdAt, 80),
         updatedAt: cleanText(item.updatedAt, 80),
-      }, classification ? { classification } : {});
+      }, classification ? { classification } : {}, dmpCategory ? { dmpCategory } : {});
     }).filter(Boolean);
     return {
       schema: 1,
@@ -1109,7 +1125,8 @@
       const name = cleanText(item.name, 120);
       if (!id || !name || storeIds.has(id)) return null;
       storeIds.add(id);
-      return {
+      const dmpCategory = sanitizeStoreDmpCategory(item.dmpCategory);
+      return Object.assign({
         id,
         name,
         groupId: storeGroupIds.has(item.groupId) ? item.groupId : '',
@@ -1120,7 +1137,7 @@
             ? item.credentialBindings.xiaohongshuAccountIds.slice() : item.credentialBindings && item.credentialBindings.xiaohongshuAccountId
               ? [item.credentialBindings.xiaohongshuAccountId] : [],
         },
-      };
+      }, dmpCategory ? { dmpCategory } : {});
     }).filter(Boolean);
     const accountIds = new Set();
     const accounts = (Array.isArray(source.accounts) ? source.accounts : []).slice(0, 500).map((value) => {
@@ -1216,6 +1233,7 @@
       throw new Error('蒲公英、聚光必须使用账号库：先退出，再登录所选品牌账号后取数。');
     }
     const concurrentAccountTabs = Number(source.concurrentAccountTabs);
+    const dmpCategory = sanitizeStoreDmpCategory(source.dmpCategory);
     return {
       taskType: 'report',
       platforms,
@@ -1225,6 +1243,7 @@
         [2, 3].includes(concurrentAccountTabs)
         ? concurrentAccountTabs
         : undefined,
+      ...(dmpCategory ? { dmpCategory } : {}),
       store: {
         id: storeId,
         name: storeName,

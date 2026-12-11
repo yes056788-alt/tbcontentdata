@@ -38,6 +38,7 @@
           </fieldset>
 
           <div class="task-fields xhs-date-fields"><div class="field-block"><label for="xhsDateFrom">小红书开始日期</label><input id="xhsDateFrom" type="date"></div><div class="field-block"><label for="xhsDateTo">小红书结束日期</label><input id="xhsDateTo" type="date"></div><div class="field-block"><label for="juguangConcurrentTabs">聚光账户扫描</label><select id="juguangConcurrentTabs"><option value="">单标签安全扫描（默认）</option><option value="2">2 标签并发（先自检）</option><option value="3">3 标签并发（先自检）</option></select></div></div>
+          <p id="dmpCategoryStatus" class="dmp-category-status" hidden></p>
           <div class="task-scope">小红书按中国标准时间（Asia/Shanghai）取数；蒲公英日期口径为笔记发布时间，星河和聚光按所选经营周期。蒲公英、聚光逐个平台执行退出旧账号、确认登录页、输入所选品牌账号密码、登录成功后取数。未确认退出或未提交本次凭据，不允许取数；多个小红书账号依次处理。普通失败只影响该账号的平台，其他任务继续。遇到登录验证码、滑块或安全验证时等待人工处理。星河只采一次，全部结束后汇总并按 noteId 联表。</div>
           <div class="task-actions"><button id="startCurrentTaskBtn" class="button primary" type="button">开始一键取数</button><button id="cancelCurrentTaskBtn" class="button danger" type="button" hidden disabled>取消任务</button></div>
         </div>

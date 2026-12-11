@@ -2391,3 +2391,29 @@ html.embedded-view .report-shell {
     flex: 1;
   }
 }
+
+.dmp-category-status {
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  border: 1px solid #d7e1ed;
+  border-radius: 6px;
+  background: #f8fafd;
+  color: #475467;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dmp-category-status strong {
+  color: #175cd3;
+}
+
+.dmp-category-status a {
+  margin-left: 8px;
+  color: #175cd3;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.dmp-category-status a:hover {
+  text-decoration: underline;
+}

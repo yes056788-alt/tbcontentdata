@@ -207,6 +207,7 @@ async function buildExtensionPackage() {
     "diagnosis-popup.js",
     "rules.js",
     "background.js",
+    "dmp-assets-rules.js",
     "dmp-content-script.js",
     "wxt-report-content.js",
     "dmp-crowd-presets.json",

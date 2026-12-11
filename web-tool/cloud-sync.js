@@ -510,6 +510,17 @@
     };
   }
 
+  function sanitizeStoreDmpCategory(value) {
+    if (!isPlainObject(value)) return null;
+    const catValue = cleanText(value.value, 64);
+    const catName = cleanText(value.name, 160);
+    if (!catValue && !catName) return null;
+    return {
+      value: catValue,
+      name: catName,
+    };
+  }
+
   function sanitizeDirectory(value) {
     if (!isPlainObject(value) || Number(value.schema) !== 1 || !timestamp(value.updatedAt)) return null;
     const groupIds = new Set();
@@ -529,13 +540,14 @@
       if (!id || !name || storeIds.has(id)) return null;
       storeIds.add(id);
       const classification = sanitizeStoreClassification(store.classification);
+      const dmpCategory = sanitizeStoreDmpCategory(store.dmpCategory);
       return Object.assign({
         id,
         name,
         groupId: groupIds.has(store.groupId) ? store.groupId : '',
         createdAt: cleanText(store.createdAt, 80),
         updatedAt: cleanText(store.updatedAt, 80),
-      }, classification ? { classification } : {});
+      }, classification ? { classification } : {}, dmpCategory ? { dmpCategory } : {});
     }).filter(Boolean);
     return {
       schema: 1,

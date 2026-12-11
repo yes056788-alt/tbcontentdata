@@ -4,6 +4,7 @@
   const CHANNEL = 'taobao-full-chain-tool-v1';
   const VAULT_KEY = 'taobaoAccountVaultV1';
   const PROJECT_DIRECTORY_KEY = 'taobaoProjectDirectoryV1';
+  const DMP_CATEGORY_CATALOG_KEY = 'dmpCategoryCatalogV1';
   const pendingRequests = new Map();
   const $ = (selector) => document.querySelector(selector);
 
@@ -11,6 +12,7 @@
   let encryptedVault = null;
   let masterPassword = '';
   let vaultData = null;
+  let dmpCategoryCatalog = [];
   let vaultSessionResumed = false;
   let vaultSaveQueue = Promise.resolve();
   let vaultClearing = false;
@@ -290,7 +292,8 @@
       if (!name) return;
       let storeId = String(item.id || id('store')).slice(0, 100);
       if (storeIds.has(storeId)) storeId = id('store');
-      const store = {
+      const dmpCategory = sanitizeStoreDmpCategory(item.dmpCategory);
+      const store = Object.assign({
         id: storeId,
         name,
         groupId: storeGroupIds.has(item.groupId) ? item.groupId : '',
@@ -303,7 +306,7 @@
         },
         createdAt: String(item.createdAt || nowIso()),
         updatedAt: String(item.updatedAt || nowIso()),
-      };
+      }, dmpCategory ? { dmpCategory } : {});
       stores.push(store);
       storeIds.add(store.id);
       storeKeys.set(name.toLowerCase(), store.id);
@@ -376,6 +379,44 @@
     };
   }
 
+  function sanitizeStoreDmpCategory(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const catValue = classificationText(value.value, 64);
+    const catName = classificationText(value.name, 160);
+    if (!catValue && !catName) return null;
+    return { value: catValue, name: catName };
+  }
+
+  function formatStoreDmpCategory(category) {
+    const clean = sanitizeStoreDmpCategory(category);
+    if (!clean) return '';
+    if (clean.name && clean.value) return clean.name + ' (' + clean.value + ')';
+    return clean.name || clean.value;
+  }
+
+  function normalizeDmpText(text) {
+    return String(text == null ? '' : text).normalize('NFKC').toLowerCase().trim();
+  }
+
+  function parseStoreDmpCategoryInput(rawText) {
+    const text = String(rawText == null ? '' : rawText).trim();
+    if (!text) return null;
+    const parenMatch = text.match(/^(.*?)\s*[（(]\s*(\d+)\s*[）)]\s*$/);
+    if (parenMatch) {
+      return sanitizeStoreDmpCategory({ value: parenMatch[2], name: parenMatch[1] });
+    }
+    const matched = dmpCategoryCatalog.find((item) => (
+      String(item.value) === text || normalizeDmpText(item.name) === normalizeDmpText(text)
+    ));
+    if (matched) {
+      return sanitizeStoreDmpCategory({ value: matched.value, name: matched.name });
+    }
+    if (/^\d+$/.test(text)) {
+      return sanitizeStoreDmpCategory({ value: text, name: '' });
+    }
+    return sanitizeStoreDmpCategory({ value: '', name: text });
+  }
+
   function syncProjectDirectory(snapshot) {
     return request('getStorage', { keys: [PROJECT_DIRECTORY_KEY] }, 30000).then((stored) => {
       const currentDirectory = stored && stored[PROJECT_DIRECTORY_KEY] &&
@@ -389,14 +430,16 @@
         if (storeId && classification) classificationByStoreId.set(storeId, classification);
       });
       const stores = (Array.isArray(snapshot.stores) ? snapshot.stores : []).map((store) => {
-        const classification = classificationByStoreId.get(String(store && store.id || ''));
+        const storeId = String(store && store.id || '');
+        const classification = classificationByStoreId.get(storeId);
+        const dmpCategory = sanitizeStoreDmpCategory(store && store.dmpCategory);
         return Object.assign({
-          id: String(store && store.id || '').slice(0, 100),
+          id: storeId.slice(0, 100),
           name: String(store && store.name || '').trim().slice(0, 120),
           groupId: String(store && store.groupId || '').slice(0, 100),
           createdAt: String(store && store.createdAt || '').slice(0, 80),
           updatedAt: String(store && store.updatedAt || '').slice(0, 80),
-        }, classification ? { classification } : {});
+        }, classification ? { classification } : {}, dmpCategory ? { dmpCategory } : {});
       });
       return request('setProjectDirectory', {
         directory: {
@@ -601,8 +644,11 @@
         ? (isDefaultCredential(account, store) ? '默认登录' : '已启用')
         : '停用';
       const statusTone = account.enabled && isDefaultCredential(account, store) ? 'success' : 'empty';
+      const categoryLabel = formatStoreDmpCategory(store && store.dmpCategory);
+      const storeCell = '<strong>' + escapeHtml(store && store.name || '-') + '</strong>' +
+        (categoryLabel ? '<small class="account-store-category">类目：' + escapeHtml(categoryLabel) + '</small>' : '');
       return '<tr><td><span class="account-platform-badge is-' + escapeHtml(platform) + '">' +
-        escapeHtml(accountPlatformLabel(platform)) + '</span></td><td><strong>' + escapeHtml(store && store.name || '-') + '</strong></td>' +
+        escapeHtml(accountPlatformLabel(platform)) + '</span></td><td>' + storeCell + '</td>' +
         '<td>' + escapeHtml(maskUsername(account.username)) + '</td>' +
         '<td>' + escapeHtml(groupName(store && store.groupId)) + '</td><td>' +
         escapeHtml(platform === 'taobao' ? account.roleKeyword : '-') + '</td>' +
@@ -617,6 +663,11 @@
     const filter = $('#storeGroupFilter').value || '__all__';
     fillStoreGroupSelect($('#storeGroupFilter'), filter, true);
     $('#knownStoreNames').innerHTML = vaultData.stores.map((store) => '<option value="' + escapeHtml(store.name) + '"></option>').join('');
+    if ($('#knownDmpCategories')) {
+      $('#knownDmpCategories').innerHTML = dmpCategoryCatalog.map((item) => (
+        '<option value="' + escapeHtml(formatStoreDmpCategory(item)) + '"></option>'
+      )).join('');
+    }
     $('#dingWebhook').value = vaultData.notification.webhook;
     $('#dingSecret').value = vaultData.notification.secret;
     renderGroups();
@@ -699,7 +750,11 @@
     const groupStores = value ? [] : vaultData.stores.filter((item) => item.groupId === groupId);
     $('#accountId').value = value ? value.id : '';
     $('#accountPlatform').value = value ? normalizeAccountPlatform(value.platform) : 'taobao';
-    $('#accountStoreName').value = store ? store.name : groupStores.length === 1 ? groupStores[0].name : '';
+    const targetStore = store || (groupStores.length === 1 ? groupStores[0] : null);
+    $('#accountStoreName').value = targetStore ? targetStore.name : '';
+    if ($('#storeDmpCategory')) {
+      $('#storeDmpCategory').value = formatStoreDmpCategory(targetStore && targetStore.dmpCategory);
+    }
     $('#loginLabel').value = value ? value.label || value.name || '' : '';
     $('#loginUsername').value = value ? value.username : '';
     $('#loginPassword').value = value ? value.password : '';
@@ -758,6 +813,11 @@
     const password = $('#loginPassword').value.slice(0, 240);
     if (!storeName || !username || !password) throw new Error('请填写完整的店铺、登录账号和密码。');
     const store = resolveStoreForAccount(existing, storeName, groupId);
+    if ($('#storeDmpCategory')) {
+      const dmpCategory = parseStoreDmpCategoryInput($('#storeDmpCategory').value);
+      if (dmpCategory) store.dmpCategory = dmpCategory;
+      else delete store.dmpCategory;
+    }
     const previousStoreId = existing && existing.storeId;
     const previousPlatform = existing && existing.platform;
     const value = {
@@ -862,8 +922,12 @@
       vaultAccessGeneration += 1;
       vaultClearing = false;
       const generation = vaultAccessGeneration;
-      const stored = await request('getStorage', { keys: [VAULT_KEY, PROJECT_DIRECTORY_KEY] });
+      const stored = await request('getStorage', { keys: [VAULT_KEY, PROJECT_DIRECTORY_KEY, DMP_CATEGORY_CATALOG_KEY] });
       if (generation !== vaultAccessGeneration || vaultClearing) return;
+      const catalog = stored && stored[DMP_CATEGORY_CATALOG_KEY];
+      if (catalog && Array.isArray(catalog.categories)) {
+        dmpCategoryCatalog = catalog.categories;
+      }
       encryptedVault = stored && stored[VAULT_KEY] || null;
       legacyRecoveryAvailable = !encryptedVault && canRecoverLegacyVault(binding);
       if (encryptedVault) {
@@ -1074,6 +1138,13 @@
   $('#accountSearch').addEventListener('input', renderAccounts);
   $('#storeGroupFilter').addEventListener('change', () => { renderGroups(); renderAccounts(); });
   $('#accountPlatform').addEventListener('change', syncAccountPlatformFields);
+  $('#accountStoreName').addEventListener('change', () => {
+    if (!vaultData || !$('#storeDmpCategory')) return;
+    const name = $('#accountStoreName').value.trim().toLowerCase();
+    if (!name) return;
+    const matched = vaultData.stores.find((item) => item.name.toLowerCase() === name);
+    if (matched) $('#storeDmpCategory').value = formatStoreDmpCategory(matched.dmpCategory);
+  });
   $('#closeAccountDialogBtn').addEventListener('click', closeAccountDialog);
   $('#cancelAccountBtn').addEventListener('click', closeAccountDialog);
   $('#showAccountPassword').addEventListener('change', (event) => {

@@ -1108,6 +1108,8 @@
 
   function dmpMissingCrowdMessage(role) {
     const snapshot = reportData.dmp;
+    const explicitReason = snapshot && snapshot.missingReasonByRole && snapshot.missingReasonByRole[role];
+    if (explicitReason) return String(explicitReason);
     if (Array.isArray(snapshot.requestedRoles)) {
       if (!snapshot.requestedRoles.includes(role)) return '本次未采集此人群';
     } else if (['industryCategory', 'industryCategoryPurchase', 'storePurchase'].includes(role)) {
@@ -1253,9 +1255,15 @@
       DMP_CROWDS.map((definition) => {
         const result = byRole.get(definition.role);
         const crowd = result && result.crowd || {};
+        const crowdIdText = String(crowd.crowdId || '');
+        const subtitle = !result
+          ? dmpMissingCrowdMessage(definition.role)
+          : crowdIdText.startsWith('rule:')
+            ? '实时规则 · 近 ' + (Number(crowd.days) || 30) + ' 日'
+            : 'ID ' + escapeHtml(crowdIdText || '—');
         return '<div class="dmp-legend-item' + (result ? '' : ' missing') + '"><i style="background:' + definition.color + '"></i>' +
           '<div><strong>' + escapeHtml(dmpPackageName(result, definition.name)) + '</strong><span>' +
-          (result ? 'ID ' + escapeHtml(crowd.crowdId || '—') : dmpMissingCrowdMessage(definition.role)) + '</span></div><b>' +
+          subtitle + '</span></div><b>' +
           escapeHtml(result ? formatDmpCount(crowd.coverage) : '—') + '</b></div>';
       }).join('') + '</div></section>' + warningMarkup + renderDmpAssetDiagnosis(byRole) +
       renderDmpTag('consumer', '消费能力等级') + '<div class="dmp-diagnosis"><div class="dmp-age-card">' +
@@ -1271,7 +1279,11 @@
       return;
     }
     const count = dmpResultsByRole().size;
-    document.getElementById('dmpContext').textContent = '达摩盘 · 已读取 ' + count + '/' + DMP_CROWDS.length + ' 个人群 · 年龄与消费能力等级';
+    const categoryName = reportData.dmp && reportData.dmp.category && reportData.dmp.category.name;
+    const modePrefix = reportData.dmp && reportData.dmp.mode === 'rule-assets' ? '达摩盘实时规则' : '达摩盘';
+    document.getElementById('dmpContext').textContent = modePrefix +
+      (categoryName ? ' · 行业：' + categoryName : '') +
+      ' · 已读取 ' + count + '/' + DMP_CROWDS.length + ' 个人群 · 年龄与消费能力等级';
     target.innerHTML = buildDmpMarkup();
   }
 

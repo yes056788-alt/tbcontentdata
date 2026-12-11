@@ -152,6 +152,17 @@ function sanitizeStoreClassification(value: unknown): Record<string, unknown> | 
   };
 }
 
+function sanitizeStoreDmpCategory(value: unknown): Record<string, string> | null {
+  if (!isRecord(value)) return null;
+  const catValue = cleanText(value.value, 64);
+  const catName = cleanText(value.name, 160);
+  if (!catValue && !catName) return null;
+  return {
+    value: catValue,
+    name: catName,
+  };
+}
+
 export function validateDirectory(value: unknown): Record<string, unknown> {
   const directory = requireObject(value, "directory 必须是 JSON 对象。");
   if (directory.schema !== undefined && Number(directory.schema) !== 1) {
@@ -181,6 +192,7 @@ export function validateDirectory(value: unknown): Record<string, unknown> {
     storeIds.add(id);
     const groupId = cleanText(store.groupId, 100);
     const classification = sanitizeStoreClassification(store.classification);
+    const dmpCategory = sanitizeStoreDmpCategory(store.dmpCategory);
     stores.push({
       id,
       name,
@@ -188,6 +200,7 @@ export function validateDirectory(value: unknown): Record<string, unknown> {
       createdAt: cleanText(store.createdAt, 80),
       updatedAt: cleanText(store.updatedAt, 80),
       ...(classification ? { classification } : {}),
+      ...(dmpCategory ? { dmpCategory } : {}),
     });
   }
 

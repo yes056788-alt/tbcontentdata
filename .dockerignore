@@ -23,6 +23,7 @@
 !diagnosis-spec.js
 !background.js
 !content-script.js
+!dmp-assets-rules.js
 !dmp-content-script.js
 !dmp-crowd-presets.json
 !dmp-page-hook.js

@@ -17,7 +17,7 @@ const reportHtml = fs.readFileSync(path.join(root, 'web-tool', 'report.html'), '
 const vaultSource = fs.readFileSync(path.join(root, 'web-tool', 'account-vault.js'), 'utf8');
 const server = fs.readFileSync(path.join(root, 'web-tool', 'server.mjs'), 'utf8');
 
-assert.equal(manifest.version, '2.37.76');
+assert.equal(manifest.version, '2.37.79');
 assert.ok(manifest.host_permissions.includes('https://oapi.dingtalk.com/*'));
 assert.ok(manifest.content_scripts.some((entry) => (
   entry.matches.includes('*://adstar.alimama.com/*') && entry.js.includes('xinghe-content-script.js')
@@ -109,7 +109,7 @@ assert.match(background, /runMode/);
 assert.match(background, /storeId: safeAccount\.storeId/);
 assert.match(background, /noPermission: Boolean/);
 assert.doesNotMatch(background, /await ensureBusinessDefenseAutoCollectTask\(\{ platforms \}\)\.promise/);
-assert.match(background, /await ensureContentDiagnosisReportTask\(\{ platforms, signal \}\)\.promise/);
+assert.match(background, /await ensureContentDiagnosisReportTask\(\{\s*platforms,\s*storeId:\s*account\.storeId,\s*signal,?\s*\}\)\.promise/);
 assert.match(background, /const hasNextAccount = index \+ 1 < accounts\.length/);
 assert.match(xinghe, /kind: 'rolePicker'/);
 assert.match(xinghe, /kind: 'noPermission'/);

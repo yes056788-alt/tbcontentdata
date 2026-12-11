@@ -98,6 +98,7 @@ const PROJECT_DIRECTORY_KEY = 'taobaoProjectDirectoryV1';
 const PROJECT_TASK_STATUS_KEY = 'taobaoProjectTaskStatusV1';
 const STORE_RUN_INDEX_KEY = 'taobaoStoreRunIndexV1';
 const STORE_RUN_KEY_PREFIX = 'taobaoStoreRunV1:';
+const DMP_CATEGORY_CATALOG_KEY = 'dmpCategoryCatalogV1';
 const PLATFORM_TASK_IDS = ['sycm', 'guanghe', 'wxt', 'dmp'];
 const XHS_PLATFORM_TASK_IDS = ['adstar', 'pgy', 'juguang'];
 const REPORT_PLATFORM_TASK_IDS = PLATFORM_TASK_IDS.concat(XHS_PLATFORM_TASK_IDS);
@@ -3816,383 +3817,147 @@ async function runContentDiagnosisWxtSection(tabId, runId, section) {
   });
 }
 
+function sanitizeStoreDmpCategoryConfig(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const catValue = String(value.value == null ? '' : value.value).trim().slice(0, 64);
+  const catName = String(value.name == null ? '' : value.name).trim().slice(0, 160);
+  if (!catValue && !catName) return null;
+  return { value: catValue, name: catName };
+}
+
+async function resolveStoreDmpCategory(storeId, explicitCategory) {
+  const direct = sanitizeStoreDmpCategoryConfig(explicitCategory);
+  if (direct) return direct;
+  const targetStoreId = String(storeId || '').trim();
+  if (!targetStoreId) return null;
+  const stored = await chrome.storage.local.get(PROJECT_DIRECTORY_KEY);
+  const directory = stored && stored[PROJECT_DIRECTORY_KEY];
+  const stores = Array.isArray(directory && directory.stores) ? directory.stores : [];
+  const store = stores.find((item) => item && String(item.id || '') === targetStoreId);
+  const fromDirectory = sanitizeStoreDmpCategoryConfig(store && store.dmpCategory);
+  if (fromDirectory) return fromDirectory;
+  try {
+    const sessionVault = await readValidatedAccountSession();
+    const vaultStores = Array.isArray(sessionVault && sessionVault.vault && sessionVault.vault.stores)
+      ? sessionVault.vault.stores
+      : [];
+    const vaultStore = vaultStores.find((item) => item && String(item.id || '') === targetStoreId);
+    return sanitizeStoreDmpCategoryConfig(vaultStore && vaultStore.dmpCategory);
+  } catch (error) {
+    return null;
+  }
+}
+
+async function cacheDmpCategoryCatalog(categories, shop) {
+  if (!Array.isArray(categories) || !categories.length) return;
+  const cleaned = categories
+    .map((item) => sanitizeStoreDmpCategoryConfig(item))
+    .filter((item) => item && item.value && item.name);
+  if (!cleaned.length) return;
+  await chrome.storage.local.set({
+    [DMP_CATEGORY_CATALOG_KEY]: {
+      schema: 1,
+      updatedAt: Date.now(),
+      shop: shop && typeof shop === 'object'
+        ? { name: String(shop.name || ''), shopId: String(shop.shopId || '') }
+        : null,
+      categories: cleaned,
+    },
+  });
+}
+
 async function runBusinessDefenseDmp(options) {
   const includeXiaohongshu = !(options && options.includeXiaohongshu === false);
   const targets = [
-    { key: 'tt', name: '淘天内容人群资产' },
-    { key: 'store', name: '全店人群资产' },
-  ];
-  if (includeXiaohongshu) targets.push(
     { key: 'industryCategory', name: '行业类目人群资产' },
     { key: 'industryCategoryPurchase', name: '行业类目购买人群资产' },
+    { key: 'store', name: '全店人群资产' },
     { key: 'storePurchase', name: '店铺购买人群资产' },
-    { key: 'xhs', name: '小红书内容人群资产' },
-    { key: 'xhsVisit', name: '小红书进店人群' },
-  );
-  const expectedRoles = targets.filter(({ key }) =>
+    { key: 'tt', name: '淘天内容人群资产' },
+  ];
+  if (includeXiaohongshu) {
+    targets.push(
+      { key: 'xhs', name: '小红书内容人群资产' },
+      { key: 'xhsVisit', name: '小红书进店人群' },
+    );
+  }
+  const expectedRoles = targets.filter(({ key }) => (
     options?.requireXiaohongshu !== false || !['xhs', 'xhsVisit'].includes(key)
-  ).map(({ key }) => key);
+  )).map(({ key }) => key);
+  const configuredCategory = await resolveStoreDmpCategory(
+    options && options.storeId,
+    options && options.dmpCategory
+  );
   const tabId = await openOrReuseTab(BUSINESS_DEFENSE_DMP_URL, ['*://dmp.taobao.com/*']);
   await waitTabComplete(tabId, 45000);
   await reloadPlatformTab(tabId, 45000);
-  const targetNames = targets.map(({ name }) => name);
-  const inspection = await runDmpCrowdPresetAction(tabId, 'inspect', { names: targetNames });
-  const inspectedCrowds = inspection && Array.isArray(inspection.results) ? inspection.results : [];
-  if (!inspection || inspection.ok === false) {
-    throw new Error(
-      'DMP 未能读取“我的人群”列表，请确认达摩盘页面已登录。'
-    );
-  }
-  const availableCrowds = inspectedCrowds.filter((item) => item && item.exists && item.crowdId);
-  if (!availableCrowds.length) {
-    throw new Error('DMP 尚未找到本次任务需要的目标人群包，请先手动创建至少一个人群包。');
-  }
-  const ensureResult = {
-    ok: true,
-    account: inspection.account,
-    results: availableCrowds.map((item) => ({
-      name: item.name,
-      ok: true,
-      exists: true,
-      skipped: true,
-      verified: true,
-      crowdId: item.crowdId,
-      actualName: item.actualName,
-      coverage: item.coverage,
-      message: '已读取手动创建的人群',
-    })),
-  };
   await waitMilliseconds(350);
   await injectScripts(tabId, [
-    { files: ['dmp-page-hook.js'], world: 'MAIN' },
+    { files: ['dmp-assets-rules.js'], world: 'MAIN' },
   ]);
+
   let results;
   try {
     results = await chrome.scripting.executeScript({
       target: { tabId },
       world: 'MAIN',
-      func: async (creationResults, wanted) => {
-        const REQUEST_TYPE = 'DMP_PORTRAIT_REQUEST_V2';
-        const RESPONSE_TYPE = 'DMP_PORTRAIT_RESPONSE_V2';
-        const normalize = (value) => String(value || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
-        const isUsableCoverageValue = (value) => {
-          if (typeof value === 'number') return Number.isFinite(value);
-          if (typeof value !== 'string') return false;
-          const text = value.trim();
-          if (!text || /计算中|生成中|处理中|暂无|^[-–—]+$/.test(text)) return false;
-          return /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:万|亿)?$/.test(
-            text.replace(/[,，\s]/g, '').replace(/[人个]$/, '')
-          );
-        };
-        const coverageFrom = (...values) => {
-          const usable = values.find(isUsableCoverageValue);
-          if (usable !== undefined) return usable;
-          const pending = values.find((value) => (
-            value !== undefined && value !== null && String(value).trim() !== ''
-          ));
-          return pending === undefined ? '' : pending;
-        };
-        const compactCrowd = (crowd, fallback) => {
-          const source = crowd && typeof crowd === 'object' ? crowd : {};
-          const base = fallback && typeof fallback === 'object' ? fallback : {};
-          return {
-            crowdId: source.crowdId ?? source.id ?? base.crowdId ?? base.id ?? '',
-            crowdName: base.crowdName || base.name || source.crowdName || source.name || '',
-            coverage: coverageFrom(
-              source.crowdNum, source.coverNum, source.coverage, source.crowdSize,
-              source.size, source.num, source.uv, source.count, source.population, source.optionNum,
-              base.crowdNum, base.coverNum, base.coverage, base.crowdSize,
-              base.size, base.num, base.uv, base.count, base.population, base.optionNum
-            ),
-          };
-        };
-        const hasCoverage = (crowd) => isUsableCoverageValue(crowd && crowd.coverage);
-        const sleep = (duration) => new Promise((resolve) => setTimeout(resolve, duration));
-        let stage = '初始化页面桥接';
-        function dmpAction(action, payload) {
-          const id = 'bd-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
-          return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-              window.removeEventListener('message', onMessage);
-              reject(new Error('DMP ' + action + ' 超时'));
-            }, 45000);
-            function onMessage(event) {
-              if (event.source !== window) return;
-              const message = event.data;
-              if (!message || message.type !== RESPONSE_TYPE || message.id !== id) return;
-              clearTimeout(timer);
-              window.removeEventListener('message', onMessage);
-              if (message.ok) resolve(message.data);
-              else reject(new Error(message.message || ('DMP ' + action + ' 失败')));
-            }
-            window.addEventListener('message', onMessage);
-            window.postMessage({ type: REQUEST_TYPE, id, action, payload: payload || {} }, '*');
-          });
-        }
-
-        try {
-          const selectedByRole = new Map();
-          (Array.isArray(creationResults) ? creationResults : []).forEach((result) => {
-            const item = wanted.find((candidate) => normalize(candidate.name) === normalize(result && result.name));
-            if (!item || !result || !result.crowdId) return;
-            selectedByRole.set(item.key, {
-              role: item.key,
-              crowd: compactCrowd({
-                crowdId: result.crowdId,
-                crowdName: result.actualName || item.name,
-                coverage: result.coverage,
-              }),
-            });
-          });
-          const availableWanted = wanted.filter((item) => selectedByRole.has(item.key));
-          if (!availableWanted.length) throw new Error('未找到可读取的已有人群包。');
-          stage = '读取已有人群包人数';
-          for (let attempt = 0; attempt < 12; attempt += 1) {
-            let crowds = [];
-            const needsRefresh = availableWanted.some((item) => (
-              !hasCoverage(selectedByRole.get(item.key).crowd)
-            ));
-            if (needsRefresh) {
-              const crowdResult = await dmpAction('listCrowds', {
-                pageSize: 500,
-                all: attempt === 0 || attempt % 4 === 0,
-              });
-              crowds = Array.isArray(crowdResult && crowdResult.list) ? crowdResult.list : [];
-            }
-            for (const item of availableWanted) {
-              const previous = selectedByRole.get(item.key);
-              const summary = crowds.find((crowd) => (
-                String(crowd?.crowdId ?? crowd?.id ?? '') === String(previous.crowd.crowdId)
-              ));
-              if (!summary && !previous) continue;
-              let crowd = summary ? compactCrowd(summary, previous.crowd) : previous.crowd;
-              if (!hasCoverage(crowd) && previous && hasCoverage(previous.crowd)) crowd = previous.crowd;
-              if (!hasCoverage(crowd)) {
-                try {
-                  const detailed = await dmpAction('getCrowd', { crowdId: crowd.crowdId });
-                  crowd = compactCrowd(detailed, crowd);
-                } catch (error) {}
-              }
-              selectedByRole.set(item.key, { role: item.key, crowd });
-            }
-            const allSized = availableWanted.every((item) => (
-              hasCoverage(selectedByRole.get(item.key).crowd)
-            ));
-            if (allSized) break;
-            if (attempt < 11) await sleep(3000);
-          }
-          const pendingCrowds = availableWanted.filter((item) => (
-            !hasCoverage(selectedByRole.get(item.key).crowd)
-          ));
-
-          let orderedGroups = [];
-          let portraitSetupError = '';
-          stage = '读取画像标签分组';
-          try {
-            const groups = await dmpAction('getTagGroups', {});
-            orderedGroups = (Array.isArray(groups) ? groups : []).slice().sort((left, right) => {
-              const priority = (group) => /年龄|消费|购买力|画像|属性/.test(normalize(group && group.name)) ? 1 : 0;
-              return priority(right) - priority(left);
-            });
-            if (!orderedGroups.length) portraitSetupError = '画像页未返回任何标签分组。';
-          } catch (error) {
-            portraitSetupError = error && error.message ? error.message : String(error);
-          }
-
-          const isAgeTag = (tag) => {
-            const name = normalize(tag && tag.tagName);
-            return name === '年龄' || name.includes('年龄段') || name.includes('用户年龄') ||
-              name.includes('消费者年龄') || name.includes('人群年龄') || name.includes('年龄分布');
-          };
-          const isConsumerTag = (tag) => {
-            const name = normalize(tag && tag.tagName);
-            return name.includes('消费能力等级') || name.includes('购买力等级') ||
-              name === '消费能力' || name === '购买力';
-          };
-
-          async function findPortraitTags(crowd) {
-            if (portraitSetupError) throw new Error(portraitSetupError);
-            const found = { age: null, consumer: null };
-            let checked = 0;
-            for (const group of orderedGroups) {
-              stage = '在画像标签分组中查找“年龄”和“消费能力等级”';
-              let tags;
-              try {
-                tags = await dmpAction('getTags', { groupId: group.id, crowdId: crowd.crowdId });
-              } catch (error) {
-                continue;
-              }
-              checked += 1;
-              if (!found.age) found.age = (Array.isArray(tags) ? tags : []).find(isAgeTag) || null;
-              if (!found.consumer) {
-                found.consumer = (Array.isArray(tags) ? tags : []).find(isConsumerTag) || null;
-              }
-              if (found.age && found.consumer) return found;
-            }
-            const missing = [!found.age && '年龄', !found.consumer && '消费能力等级'].filter(Boolean);
-            throw new Error('遍历' + checked + '个画像标签分组后仍未找到“' + missing.join('”、“') + '”。');
-          }
-
-          const output = [];
-          const warnings = [];
-          let portraitTags = null;
-          if (!portraitSetupError && availableWanted.length) {
-            try {
-              portraitTags = await findPortraitTags(selectedByRole.get(availableWanted[0].key).crowd);
-            } catch (error) {
-              portraitSetupError = error && error.message ? error.message : String(error);
-            }
-          }
-          for (const item of availableWanted) {
-            const crowd = selectedByRole.get(item.key).crowd;
-            if (!portraitTags) {
-              const message = portraitSetupError || '未读取到画像标签。';
-              warnings.push(item.name + '：' + message);
-              output.push({ role: item.key, crowd, charts: [], error: message });
-              continue;
-            }
-            try {
-              const maxPortraitAttempts = 5;
-              let portrait = null;
-              let charts = [];
-              let ageChart = null;
-              let consumerChart = null;
-              let portraitAttempts = 0;
-              let lastPortraitError = null;
-              for (let attempt = 1; attempt <= maxPortraitAttempts; attempt += 1) {
-                portraitAttempts = attempt;
-                stage = '生成“' + crowd.crowdName + '”年龄与消费能力画像（第' + attempt + '次）';
-                try {
-                  const candidate = await dmpAction('buildPortrait', {
-                    crowdId: crowd.crowdId,
-                    crowdName: crowd.crowdName,
-                    tags: [portraitTags.age, portraitTags.consumer].map((tag) => ({
-                      id: tag.id,
-                      tagId: tag.tagId,
-                      tagName: tag.tagName,
-                      _multiGroupOptions: tag._multiGroupOptions,
-                    })),
-                  });
-                  portrait = candidate || portrait;
-                  const candidateCharts = Array.isArray(candidate && candidate.charts) ? candidate.charts : [];
-                  const candidateAge = candidateCharts.find((chart) => (
-                    isAgeTag({ tagName: chart && chart.tagName })
-                  )) || null;
-                  const candidateConsumer = candidateCharts.find((chart) => (
-                    isConsumerTag({ tagName: chart && chart.tagName })
-                  )) || null;
-                  const rowCount = (chart) => (
-                    chart && Array.isArray(chart.rows) ? chart.rows.length : 0
-                  );
-                  if (candidateAge && (!ageChart || rowCount(candidateAge) > rowCount(ageChart))) {
-                    ageChart = candidateAge;
-                  }
-                  if (candidateConsumer && (
-                    !consumerChart || rowCount(candidateConsumer) > rowCount(consumerChart)
-                  )) {
-                    consumerChart = candidateConsumer;
-                  }
-                  charts = [ageChart, consumerChart].filter(Boolean);
-                  const hasAgeRows = Boolean(ageChart && Array.isArray(ageChart.rows) && ageChart.rows.length);
-                  const hasConsumerRows = Boolean(
-                    consumerChart && Array.isArray(consumerChart.rows) && consumerChart.rows.length
-                  );
-                  if (hasAgeRows && hasConsumerRows) break;
-                  lastPortraitError = null;
-                } catch (error) {
-                  lastPortraitError = error;
-                  const errorText = error && error.message ? error.message : String(error);
-                  if (/未登录|无权限|权限不足|验证码|滑块|身份校验|HTTP\s*(?:401|403)/i.test(errorText)) {
-                    throw error;
-                  }
-                }
-                if (attempt < maxPortraitAttempts) await sleep(1500 * attempt);
-              }
-              if (!portrait && lastPortraitError) throw lastPortraitError;
-              const chartWarnings = [];
-              const attemptSuffix = portraitAttempts > 1 ? '（已尝试' + portraitAttempts + '次）' : '';
-              if (!ageChart || !Array.isArray(ageChart.rows) || !ageChart.rows.length) {
-                chartWarnings.push('年龄画像未返回分层数据' + attemptSuffix);
-              }
-              if (!consumerChart || !Array.isArray(consumerChart.rows) || !consumerChart.rows.length) {
-                chartWarnings.push('消费能力画像未返回分层数据' + attemptSuffix);
-              }
-              if (lastPortraitError) {
-                const message = lastPortraitError && lastPortraitError.message
-                  ? lastPortraitError.message
-                  : String(lastPortraitError);
-                chartWarnings.push('画像重试末次请求失败：' + message);
-              }
-              const levelText = (consumerChart && Array.isArray(consumerChart.rows) ? consumerChart.rows : [])
-                .map((row) => normalize(row && (row.optionName || row.name || row.label || row.optionValue)))
-                .join('|');
-              const missingLevels = ['l1', 'l2', 'l4', 'l5'].filter((level) => !levelText.includes(level));
-              if (consumerChart && missingLevels.length) {
-                chartWarnings.push('消费能力画像缺少' + missingLevels.join('、').toUpperCase() + '分层');
-              }
-              if (chartWarnings.length) warnings.push(item.name + '：' + chartWarnings.join('、'));
-              output.push({
-                role: item.key,
-                crowd: compactCrowd(portrait && portrait.crowd, crowd),
-                charts,
-                warnings: chartWarnings,
-                portraitAttempts,
-              });
-            } catch (error) {
-              const message = error && error.message ? error.message : String(error);
-              warnings.push(item.name + '：' + message);
-              output.push({ role: item.key, crowd, charts: [], error: message });
-            }
-          }
-          return {
-            ok: true,
-            output,
-            selectedRoles: availableWanted.map((item) => item.key),
-            missingRoles: wanted.filter((item) => !selectedByRole.has(item.key)).map((item) => item.key),
-            pendingRoles: pendingCrowds.map((item) => item.key),
-            warnings,
-          };
-        } catch (error) {
+      func: async (taskOptions) => {
+        if (!window.TbDmpAssetsRules || typeof window.TbDmpAssetsRules.collectSevenAssetCrowds !== 'function') {
           return {
             ok: false,
-            stage,
-            message: error && error.message ? error.message : String(error),
+            stage: '初始化达摩盘实时规则模块',
+            message: '达摩盘实时取数脚本未加载，请在扩展管理页重新加载扩展。',
           };
         }
+        return window.TbDmpAssetsRules.collectSevenAssetCrowds(taskOptions);
       },
-      args: [ensureResult.results, targets],
+      args: [{
+        category: configuredCategory,
+        includeXiaohongshu,
+        maxChartAttempts: 3,
+      }],
     });
   } catch (error) {
-    const failures = (ensureResult && ensureResult.results || []).filter((item) => !item.ok).map((item) => (
-      item.name + '：' + (item.message || '创建失败')
-    ));
-    const message = error && error.message ? error.message : String(error);
-    throw new Error(failures.concat(message).join('；'));
+    throw new Error('DMP 实时取数脚本执行失败：' + (error && error.message ? error.message : String(error)));
   }
+
   const scriptResult = results && results[0] && results[0].result;
   if (scriptResult && scriptResult.ok === false) {
-    throw new Error('DMP ' + (scriptResult.stage || '画像取数') + '失败：' + (scriptResult.message || '未知错误。'));
+    throw new Error('DMP ' + (scriptResult.stage || '人群资产取数') + '失败：' + (scriptResult.message || '未知错误。'));
   }
   if (!scriptResult) {
     throw new Error('DMP 页面脚本未返回结果，请确认达摩盘页面已登录并完成加载。');
   }
-  const snapshotResults = scriptResult && scriptResult.output;
-  if (!Array.isArray(snapshotResults) || !snapshotResults.length) throw new Error('DMP 未返回画像数据。');
+  if (Array.isArray(scriptResult.categories) && scriptResult.categories.length) {
+    await cacheDmpCategoryCatalog(scriptResult.categories, scriptResult.account);
+  }
+
+  const snapshotResults = Array.isArray(scriptResult.output) ? scriptResult.output : [];
   const roleLabels = Object.fromEntries(targets.map(({ key, name }) => [key, name]));
+  const missingReasonByRole = scriptResult.missingReasonByRole && typeof scriptResult.missingReasonByRole === 'object'
+    ? scriptResult.missingReasonByRole
+    : {};
   const snapshot = {
     schema: 2,
+    mode: 'rule-assets',
     savedAt: Date.now(),
-    resultSignature: 'business-defense-auto',
+    resultSignature: 'business-defense-rule-assets',
+    account: scriptResult.account || null,
+    category: scriptResult.category || null,
+    days: Number(scriptResult.days) || 30,
+    industry30DayCoverage: String(scriptResult.industry30DayCoverage || ''),
+    selection: scriptResult.selection || null,
     requestedTags: ['年龄', '消费能力等级'],
     requestedRoles: targets.map(({ key }) => key),
     requiredRoles: expectedRoles,
     results: snapshotResults,
-    ensureResults: ensureResult && ensureResult.results || [],
+    ensureResults: Array.isArray(scriptResult.ensureResults) ? scriptResult.ensureResults : [],
+    missingReasonByRole,
   };
+
   const missingRoles = expectedRoles.filter((role) => (
     !Array.isArray(scriptResult.selectedRoles) || !scriptResult.selectedRoles.includes(role)
   ));
-  const createFailures = (ensureResult && ensureResult.results || []).filter((item) => !item.ok);
   const missingPortraitRoles = snapshotResults.filter((item) => {
     const charts = Array.isArray(item && item.charts) ? item.charts : [];
     const hasRows = (pattern) => charts.some((chart) => (
@@ -4201,9 +3966,7 @@ async function runBusinessDefenseDmp(options) {
     ));
     return !hasRows(/年龄/) || !hasRows(/消费能力|购买力/);
   }).map((item) => roleLabels[item.role] || item.role);
-  const pendingSizeRoleSet = new Set(
-    Array.isArray(scriptResult.pendingRoles) ? scriptResult.pendingRoles : []
-  );
+
   const coverageKeys = [
     'crowdNum', 'coverNum', 'coverage', 'crowdSize', 'size',
     'num', 'uv', 'count', 'population', 'optionNum',
@@ -4213,7 +3976,7 @@ async function runBusinessDefenseDmp(options) {
     if (typeof value !== 'string') return false;
     const text = value.trim();
     if (!text || /计算中|生成中|处理中|暂无|^[-–—]+$/.test(text)) return false;
-    return /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:万|亿)?$/.test(
+    return /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:万|亿)?(?:\+)?$/.test(
       text.replace(/[,，\s]/g, '').replace(/[人个]$/, '')
     );
   };
@@ -4221,14 +3984,9 @@ async function runBusinessDefenseDmp(options) {
     const crowd = item && item.crowd || {};
     return coverageKeys.some((key) => hasUsableCoverageValue(crowd[key]));
   };
-  const missingSizeRoleSet = new Set(pendingSizeRoleSet);
-  snapshotResults.forEach((item) => {
-    if (resultHasSize(item)) missingSizeRoleSet.delete(item && item.role);
-    else missingSizeRoleSet.add(item && item.role);
-  });
-  const missingSizeRoles = Array.from(missingSizeRoleSet)
-    .filter(Boolean)
-    .map((role) => roleLabels[role] || role);
+  const missingSizeRoles = snapshotResults
+    .filter((item) => !resultHasSize(item))
+    .map((item) => roleLabels[item.role] || item.role);
   const hasUsableResult = snapshotResults.some((item) => {
     const hasSize = resultHasSize(item);
     const hasPortrait = Array.isArray(item && item.charts) && item.charts.some((chart) => (
@@ -4236,15 +3994,16 @@ async function runBusinessDefenseDmp(options) {
     ));
     return hasSize || hasPortrait;
   });
-  if (!hasUsableResult || createFailures.length) {
-    const details = createFailures.map((item) => item.name + '：' + (item.message || '读取失败'));
-    if (!hasUsableResult) details.push('已有人群包的人数仍在计算，暂未返回可用数据');
+  if (!hasUsableResult) {
+    const details = Array.isArray(scriptResult.warnings) && scriptResult.warnings.length
+      ? scriptResult.warnings
+      : ['达摩盘实时取数未返回可用人数或画像数据，请确认达摩盘登录与账号权限。'];
     throw new Error(details.join('；'));
   }
   const warnings = Array.from(new Set([
     ...(Array.isArray(scriptResult.warnings) ? scriptResult.warnings : []),
     ...(missingPortraitRoles.length ? ['未读取完整年龄与消费能力画像：' + missingPortraitRoles.join('、')] : []),
-    ...(missingSizeRoles.length ? ['人群规模仍在计算：' + missingSizeRoles.join('、')] : []),
+    ...(missingSizeRoles.length ? ['未返回覆盖人数：' + missingSizeRoles.join('、')] : []),
   ]));
   snapshot.warnings = warnings;
   snapshot.missingCrowds = missingRoles.map((role) => roleLabels[role] || role);
@@ -4252,7 +4011,7 @@ async function runBusinessDefenseDmp(options) {
   await chrome.storage.local.set({ dmpPortraitSnapshotV1: snapshot });
   return {
     ok: true,
-    source: 'DMP已有人群包',
+    source: 'DMP实时规则取数',
     count: snapshotResults.length,
     partial: snapshot.partial,
     missingCrowds: snapshot.missingCrowds,
@@ -4272,7 +4031,11 @@ async function runBusinessDefenseAutoCollect(options) {
     {
       platform: 'dmp',
       name: 'DMP人群资产画像',
-      run: () => runBusinessDefenseDmp({ includeXiaohongshu: false }),
+      run: () => runBusinessDefenseDmp({
+        includeXiaohongshu: false,
+        storeId: options && options.storeId,
+        dmpCategory: options && options.dmpCategory,
+      }),
     },
   ];
   const resultsByName = new Map();
@@ -4667,7 +4430,11 @@ async function runContentDiagnosisReport(options) {
       platform: 'dmp',
       name: '内容人群画像诊断',
       run: async () => {
-        const detail = await runBusinessDefenseDmp({ requireXiaohongshu: selectedXhsPlatforms.length > 0 });
+        const detail = await runBusinessDefenseDmp({
+          requireXiaohongshu: selectedXhsPlatforms.length > 0,
+          storeId: options && options.storeId,
+          dmpCategory: options && options.dmpCategory,
+        });
         if (!detail || !detail.snapshot || !Array.isArray(detail.snapshot.results)) {
           throw new Error('DMP 未保存本次人群画像快照。');
         }
@@ -4992,7 +4759,15 @@ function sanitizeAccountSessionVault(value) {
     const name = batchText(item.name, 120);
     if (!id || !name || storeIds.has(id)) return null;
     storeIds.add(id);
-    return {
+    const rawDmpCategory = item.dmpCategory && typeof item.dmpCategory === 'object' && !Array.isArray(item.dmpCategory)
+      ? item.dmpCategory
+      : null;
+    const dmpCategoryValue = rawDmpCategory ? batchText(rawDmpCategory.value, 64) : '';
+    const dmpCategoryName = rawDmpCategory ? batchText(rawDmpCategory.name, 160) : '';
+    const dmpCategory = (dmpCategoryValue || dmpCategoryName)
+      ? { value: dmpCategoryValue, name: dmpCategoryName }
+      : null;
+    return Object.assign({
       id,
       name,
       groupId: storeGroupIds.has(item.groupId) ? item.groupId : '',
@@ -5003,7 +4778,7 @@ function sanitizeAccountSessionVault(value) {
           ? item.credentialBindings.xiaohongshuAccountIds.slice() : item.credentialBindings && item.credentialBindings.xiaohongshuAccountId
             ? [item.credentialBindings.xiaohongshuAccountId] : [],
       },
-    };
+    }, dmpCategory ? { dmpCategory } : {});
   }).filter(Boolean);
   const accountIds = new Set();
   const accounts = (Array.isArray(source.accounts) ? source.accounts : []).slice(0, 500).map((value) => {
@@ -6712,7 +6487,11 @@ async function runAccountBatch(payload, executionOptions) {
         results: completedResults,
       }));
       await assertBatchCredentialGeneration();
-      reportResult = await ensureContentDiagnosisReportTask({ platforms, signal }).promise;
+      reportResult = await ensureContentDiagnosisReportTask({
+        platforms,
+        storeId: account.storeId,
+        signal,
+      }).promise;
       await assertBatchCredentialGeneration();
     } catch (error) {
       if (accountBatchCancelRequested || isProjectTaskCancellation(error, signal)) {
@@ -7925,6 +7704,7 @@ async function runProjectTask(payload, executionOptions) {
         platforms,
         dateRange,
         storeId,
+        dmpCategory: source.dmpCategory,
         targetRoi: source.targetRoi,
         taskConcurrency: source.taskConcurrency,
         concurrentAccountTabs: source.concurrentAccountTabs,

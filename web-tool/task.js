@@ -187,6 +187,32 @@
     return directory.stores.find((store) => store.id === storeId) || null;
   }
 
+  function formatDmpCategoryLabel(category) {
+    if (!category || typeof category !== 'object') return '';
+    const name = String(category.name || '').trim();
+    const value = String(category.value || '').trim();
+    if (name && value) return name + ' (' + value + ')';
+    return name || value;
+  }
+
+  function renderDmpCategoryStatus() {
+    const statusEl = $('#dmpCategoryStatus');
+    if (!statusEl) return;
+    const showDmp = selectedPlatforms('current').includes('dmp');
+    const store = storeById(selectedStoreId);
+    if (!showDmp || !store) {
+      statusEl.hidden = true;
+      return;
+    }
+    statusEl.hidden = false;
+    const label = formatDmpCategoryLabel(store.dmpCategory);
+    if (label) {
+      statusEl.innerHTML = '达摩盘行业类目：<strong>' + escapeHtml(label) + '</strong>（来自账号库设置，超 1 亿自动切 15 日）<a href="/accounts.html">去账号库修改</a>';
+    } else {
+      statusEl.innerHTML = '当前店铺未在账号库设置达摩盘行业类目（本次将采集全店/店铺购买/淘天内容/小红书 5 类人群）<a href="/accounts.html">去账号库设置</a>';
+    }
+  }
+
   function formatDate(value) {
     const date = new Date(Number(value) || value);
     if (!Number.isFinite(date.getTime())) return '-';
@@ -396,12 +422,17 @@
       renderBatchControls();
       return;
     }
-    $('#batchAccountList').innerHTML = accounts.length ? accounts.map((account) => (
-      '<label class="batch-account-option"><input type="checkbox" data-batch-account-id="' + escapeHtml(account.id) + '"' +
+    $('#batchAccountList').innerHTML = accounts.length ? accounts.map((account) => {
+      const store = storeById(account.storeId);
+      const categoryLabel = formatDmpCategoryLabel(store && store.dmpCategory);
+      const dmpTag = categoryLabel
+        ? ' · 行业类目：' + escapeHtml(categoryLabel)
+        : ' · 未配达摩盘类目（采5类）';
+      return '<label class="batch-account-option"><input type="checkbox" data-batch-account-id="' + escapeHtml(account.id) + '"' +
         (selectedBatchAccountIds.has(account.id) ? ' checked' : '') + (locked ? ' disabled' : '') + '><span><strong>' +
         escapeHtml(account.storeName) + '</strong><small>' + escapeHtml(account.usernameMasked || '账号') +
-        (account.roleKeyword ? ' · ' + escapeHtml(account.roleKeyword) : '') + '</small></span></label>'
-    )).join('') : '<div class="batch-account-empty">当前分组没有可执行的启用淘宝账号</div>';
+        (account.roleKeyword ? ' · ' + escapeHtml(account.roleKeyword) : '') + dmpTag + '</small></span></label>';
+    }).join('') : '<div class="batch-account-empty">当前分组没有可执行的启用淘宝账号</div>';
     $('#batchAccountHint').textContent = accounts.length
       ? '当前分组共 ' + accounts.length + ' 个启用淘宝账号，可多选执行（每次最多 100 个）'
       : '当前分组没有可执行账号';
@@ -554,7 +585,7 @@
     $('#currentTaskFinishedAt').textContent = status && status.finishedAt ? formatDate(status.finishedAt) : '-';
     $('#openLatestTaskBtn').hidden = !(status && status.archiveRunId && !active);
     $('#openLatestTaskBtn').dataset.runId = status && status.archiveRunId || '';
-
+    renderDmpCategoryStatus();
   }
 
   function renderLogs() {
@@ -721,6 +752,7 @@
         concurrentAccountTabs: platforms.includes('juguang') && [2, 3].includes(juguangConcurrentTabs)
           ? juguangConcurrentTabs
           : undefined,
+        dmpCategory: platforms.includes('dmp') && store.dmpCategory ? store.dmpCategory : undefined,
         store: { id: store.id, name: store.name, groupId: store.groupId || '', groupName: groupName(store.groupId) },
       }, 30000);
       if (!response || response.ok === false) throw new Error(response && response.message || '任务启动失败。');
@@ -835,13 +867,13 @@
     selectedStoreId = '';
     syncSelectedStoreQuery();
     renderStoreOptions();
-
+    renderDmpCategoryStatus();
     renderStatus();
   });
   $('#taskStoreSelect').addEventListener('change', (event) => {
     selectedStoreId = event.currentTarget.value;
     syncSelectedStoreQuery();
-
+    renderDmpCategoryStatus();
     renderStatus();
   });
   $('#startCurrentTaskBtn').addEventListener('click', () => {
@@ -882,7 +914,7 @@
       if ($('#pageNotice').textContent === '请至少选择一个平台任务。' && selectedPlatforms(mode).length) {
         setNotice('', '');
       }
-      if (mode === 'current') renderPgyClassificationSetup(false);
+      if (mode === 'current') renderDmpCategoryStatus();
       renderBatchControls();
       renderStatus();
     });
