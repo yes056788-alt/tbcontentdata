@@ -1416,12 +1416,28 @@ async function getSycmFrameIds(tabId) {
   return (frames || []).map((frame) => frame.frameId);
 }
 
-async function sendSycmFrameMessage(tabId, frameId, message) {
+async function sendSycmFrameMessage(tabId, frameId, message, options) {
+  const config = options && typeof options === 'object' ? options : {};
+  const signal = config.signal;
+  const timeoutMs = Number(config.timeoutMs);
+  if (signal) throwIfProjectTaskCancelled(signal);
+  const pending = chrome.tabs.sendMessage(tabId, message, { frameId });
+  let timer = null;
+  const races = [Promise.resolve(pending)];
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0 && typeof setTimeout === 'function') {
+    races.push(new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('页面 frame 响应超时。')), timeoutMs);
+    }));
+  }
   try {
-    return await chrome.tabs.sendMessage(tabId, message, { frameId });
+    const raced = races.length > 1 ? Promise.race(races) : pending;
+    return await (signal ? raceWithProjectTaskSignal(raced, signal) : raced);
   } catch (error) {
+    if (signal && isProjectTaskCancellation(error, signal)) throw projectTaskCancellationError(error);
     if (!isMissingSycmReceiver(error)) throw error;
     return null;
+  } finally {
+    if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
   }
 }
 
@@ -2206,8 +2222,15 @@ const GUANGHE_TAB_PATTERNS = [
 let guangheWorkflowTail = Promise.resolve();
 let reusableGuangheContext = null;
 
-function withGuangheWorkflow(operation) {
-  const running = guangheWorkflowTail.catch(() => {}).then(operation);
+function withGuangheWorkflow(operation, signal) {
+  if (signal) throwIfProjectTaskCancelled(signal);
+  const waitTurn = signal
+    ? raceWithProjectTaskSignal(guangheWorkflowTail.catch(() => {}), signal)
+    : guangheWorkflowTail.catch(() => {});
+  const running = waitTurn.then(() => {
+    if (signal) throwIfProjectTaskCancelled(signal);
+    return operation();
+  });
   guangheWorkflowTail = running.then(() => undefined, () => undefined);
   return running;
 }
@@ -2353,7 +2376,7 @@ function shouldRetryPlatformError(error) {
   if (projectVerificationChallenge(error)) return false;
   if (error && error.retryable === false) return false;
   const message = String(error && error.message || error || '');
-  return !/(?:滑块|验证码|账号或密码|无权限|未授权|尚未找到.*人群|未找到.*人群包|请先手动创建.*人群|Cannot access contents of url|Extension manifest must request permission)/i.test(message);
+  return !/(?:滑块|验证码|账号或密码|无权限|未授权|无运营权限|无法在「[^」]+」中唯一匹配当前店铺|的字段发生变化|尚未找到.*人群|未找到.*人群包|请先手动创建.*人群|Cannot access contents of url|Extension manifest must request permission)/i.test(message);
 }
 
 async function runPlatformStepWithRetry(step, signal, trackPendingRun) {
@@ -2734,8 +2757,9 @@ function wxtLoginGateError(code, message) {
   return error;
 }
 
-async function ensureWxtBackendReady(tabId, targetUrl, timeoutMs) {
+async function ensureWxtBackendReady(tabId, targetUrl, timeoutMs, signal) {
   const deadline = Date.now() + Math.max(10000, Number(timeoutMs) || 75000);
+  const wait = (duration) => (signal ? waitMillisecondsWithSignal(duration, signal) : waitMilliseconds(duration));
   let clicked = false;
   let clickAttempted = false;
   let clickAttemptedAt = 0;
@@ -2745,6 +2769,7 @@ async function ensureWxtBackendReady(tabId, targetUrl, timeoutMs) {
   let navigatedAt = null;
   let lastError = null;
   while (Date.now() < deadline) {
+    if (signal) throwIfProjectTaskCancelled(signal);
     let tab = null;
     let frames = [];
     try {
@@ -2773,7 +2798,7 @@ async function ensureWxtBackendReady(tabId, targetUrl, timeoutMs) {
       if (targetHits >= 2) {
         const finalDelay = Math.min(800, Math.max(0, deadline - Date.now()));
         if (finalDelay <= 0) break;
-        await waitMilliseconds(finalDelay);
+        await wait(finalDelay);
         try {
           const finalTab = await chrome.tabs.get(tabId);
           const finalFrames = await readWxtBackendFrames(tabId, null, false);
@@ -2791,7 +2816,7 @@ async function ensureWxtBackendReady(tabId, targetUrl, timeoutMs) {
         targetSignature = '';
         continue;
       }
-      await waitMilliseconds(500);
+      await wait(500);
       continue;
     }
 
@@ -2832,7 +2857,7 @@ async function ensureWxtBackendReady(tabId, targetUrl, timeoutMs) {
           );
         }
       }
-      await waitMilliseconds(600);
+      await wait(600);
       continue;
     }
 
@@ -2845,17 +2870,19 @@ async function ensureWxtBackendReady(tabId, targetUrl, timeoutMs) {
       try {
         await chrome.tabs.update(tabId, { url: targetUrl, active: false });
         const remaining = Math.min(45000, Math.max(1, deadline - Date.now()));
-        await waitTabComplete(tabId, remaining);
+        await waitTabComplete(tabId, remaining, signal);
         const settleDelay = Math.min(1000, Math.max(0, deadline - Date.now()));
-        if (settleDelay > 0) await waitMilliseconds(settleDelay);
+        if (settleDelay > 0) await wait(settleDelay);
         unknownHits = 0;
         continue;
       } catch (error) {
+        if (signal && isProjectTaskCancellation(error, signal)) throw projectTaskCancellationError(error);
         lastError = error;
       }
     }
-    await waitMilliseconds(600);
+    await wait(600);
   }
+  if (signal) throwIfProjectTaskCancelled(signal);
   const detail = lastError && lastError.message ? '（' + lastError.message + '）' : '';
   throw wxtLoginGateError(
     'WXT_LOGIN_GATE_TIMEOUT',
@@ -3151,9 +3178,10 @@ async function waitForGuangheAssetOverview(tabId, timeoutMs) {
   );
 }
 
-async function waitForGuangheCollectorReady(tabId, frameId, timeoutMs) {
+async function waitForGuangheCollectorReady(tabId, frameId, timeoutMs, signal) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
+    if (signal) throwIfProjectTaskCancelled(signal);
     try {
       const results = await chrome.scripting.executeScript({
         target: { tabId, frameIds: [Number(frameId)] },
@@ -3167,13 +3195,16 @@ async function waitForGuangheCollectorReady(tabId, frameId, timeoutMs) {
         return false;
       }
     }
-    await waitMilliseconds(400);
+    await (signal ? waitMillisecondsWithSignal(400, signal) : waitMilliseconds(400));
   }
+  if (signal) throwIfProjectTaskCancelled(signal);
   return false;
 }
 
 async function runGuangheCollectorOnTab(tabId, source, options) {
-  await waitTabComplete(tabId, 30000);
+  const signal = options && options.signal;
+  if (signal) throwIfProjectTaskCancelled(signal);
+  await waitTabComplete(tabId, 30000, signal);
   const tab = await chrome.tabs.get(tabId);
   const isSycmMirror = String(tab && tab.url || '').includes(SYCM_CONTENT_ANALYSIS_PATH);
   let frames = [];
@@ -3213,6 +3244,7 @@ async function runGuangheCollectorOnTab(tabId, source, options) {
     const candidates = preferredFrames.length ? preferredFrames : [{ frameId: 0 }];
     let failure = null;
     for (const frame of candidates) {
+      if (signal) throwIfProjectTaskCancelled(signal);
       try {
         await injectScripts(tabId, [
           { files: ['page-hook.js'], world: 'MAIN', frameIds: [frame.frameId] },
@@ -3223,15 +3255,19 @@ async function runGuangheCollectorOnTab(tabId, source, options) {
         failure = { ok: false, message: error && error.message || '光合数据脚本注入失败。' };
         continue;
       }
-      const collectorReady = await waitForGuangheCollectorReady(tabId, frame.frameId, 32000);
+      const collectorReady = await waitForGuangheCollectorReady(tabId, frame.frameId, 32000, signal);
       if (!collectorReady) {
         failure = { ok: false, message: '光合资产总览接口尚未就绪。' };
         continue;
       }
       let candidate = null;
       try {
-        candidate = await sendSycmFrameMessage(tabId, frame.frameId, request);
+        candidate = await sendSycmFrameMessage(tabId, frame.frameId, request, {
+          timeoutMs: 145000,
+          signal,
+        });
       } catch (error) {
+        if (signal && isProjectTaskCancellation(error, signal)) throw projectTaskCancellationError(error);
         failure = { ok: false, message: error && error.message || '光合数据 frame 已发生变化。' };
         continue;
       }
@@ -3247,9 +3283,9 @@ async function runGuangheCollectorOnTab(tabId, source, options) {
       { files: ['page-hook.js'], world: 'MAIN' },
       { files: ['vendor/xlsx.full.min.js', 'rules.js', 'content-script.js'] },
     ]);
-    const collectorReady = await waitForGuangheCollectorReady(tabId, 0, 32000);
+    const collectorReady = await waitForGuangheCollectorReady(tabId, 0, 32000, signal);
     if (!collectorReady) throw new Error('光合资产总览接口未在页面中完成初始化。');
-    response = await sendTabMessageWithRetry(tabId, request, 150000);
+    response = await sendTabMessageWithRetry(tabId, request, 150000, undefined, signal);
   }
   if (!response || !response.ok) throw new Error(response && response.message || '光合取数失败。');
   const stored = await chrome.storage.local.get('gh_channel_snapshot');
@@ -3494,16 +3530,20 @@ async function prepareGuangheAutomaticSyncTarget(preferredWindowId) {
 }
 
 async function runBusinessDefenseGuanghe(options) {
+  const signal = options && options.signal;
+  if (signal) throwIfProjectTaskCancelled(signal);
   return withGuangheWorkflow(async () => {
+    if (signal) throwIfProjectTaskCancelled(signal);
     const tabId = await openOrReuseTab(BUSINESS_DEFENSE_GH_URL, ['*://creator.guanghe.taobao.com/*']);
     rememberGuangheContext(tabId, null, false);
-    await waitTabComplete(tabId, 30000);
-    await reloadPlatformTab(tabId, 45000);
+    await waitTabComplete(tabId, 30000, signal);
+    await reloadPlatformTab(tabId, 45000, signal);
+    if (signal) throwIfProjectTaskCancelled(signal);
     let access = await inspectGuangheAccess(tabId);
     if (access.permissionDenied) {
       const recovery = await tryGuangheSettingsRecovery(tabId);
       if (!recovery.ok) throw new Error(recovery.message || '光合账号无运营权限。');
-      await waitMilliseconds(800);
+      await (signal ? waitMillisecondsWithSignal(800, signal) : waitMilliseconds(800));
       await clickGuangheMenuItem(tabId, '内容数据', 15000, 'menu', '资产总览');
       await clickGuangheMenuItem(tabId, '资产总览', 15000);
       const readyFrame = await waitForGuangheAssetOverview(tabId, 30000);
@@ -3511,13 +3551,13 @@ async function runBusinessDefenseGuanghe(options) {
       return runGuangheCollectorOnTab(
         tabId,
         '淘宝光合（设置→内容数据→资产总览）',
-        Object.assign({}, options || {}, { preferredFrameId: readyFrame.frameId })
+        Object.assign({}, options || {}, { preferredFrameId: readyFrame.frameId, signal })
       );
     }
     const result = await runGuangheCollectorOnTab(tabId, '淘宝光合', options);
     rememberGuangheContext(tabId, null, false);
     return result;
-  });
+  }, signal);
 }
 
 async function runBusinessDefenseSycm(options) {
@@ -3762,7 +3802,8 @@ async function runBusinessDefenseWxt() {
   return response;
 }
 
-async function prepareContentDiagnosisWxtTab(section) {
+async function prepareContentDiagnosisWxtTab(section, signal) {
+  if (signal) throwIfProjectTaskCancelled(signal);
   const targetUrl = section === 'shortVideo'
     ? CONTENT_DIAGNOSIS_WXT_SHORT_URL
     : BUSINESS_DEFENSE_WXT_URL;
@@ -3770,9 +3811,10 @@ async function prepareContentDiagnosisWxtTab(section) {
     targetUrl,
     ['*://one.alimama.com/*', '*://one.alimama.hk/*']
   );
-  await waitTabComplete(tabId, 45000);
-  await reloadPlatformTab(tabId, 45000);
-  await ensureWxtBackendReady(tabId, targetUrl, 75000);
+  await waitTabComplete(tabId, 45000, signal);
+  await reloadPlatformTab(tabId, 45000, signal);
+  await ensureWxtBackendReady(tabId, targetUrl, 75000, signal);
+  if (signal) throwIfProjectTaskCancelled(signal);
   await injectScripts(tabId, [
     { files: ['wxt-report-page-hook.js', 'wxt-report-response-hook.js'], world: 'MAIN' },
     { files: ['wxt-report-trace.js'] },
@@ -3781,7 +3823,8 @@ async function prepareContentDiagnosisWxtTab(section) {
   return tabId;
 }
 
-async function runContentDiagnosisWxtSection(tabId, runId, section) {
+async function runContentDiagnosisWxtSection(tabId, runId, section, signal) {
+  if (signal) throwIfProjectTaskCancelled(signal);
   const type = section === 'shortVideo'
     ? 'WXT_GENERATE_SHORT_VIDEO_REPORT_SNAPSHOT'
     : 'WXT_GENERATE_MARKETING_REPORT_SNAPSHOT';
@@ -3790,11 +3833,12 @@ async function runContentDiagnosisWxtSection(tabId, runId, section) {
     : BUSINESS_DEFENSE_WXT_URL;
   // Short-video generation includes WXT data capture plus the queued Guanghe matching workflow.
   const timeoutMs = section === 'shortVideo' ? 20 * 60 * 1000 : 4 * 60 * 1000;
-  const collect = () => sendTabMessageWithRetry(tabId, { type, runId }, timeoutMs);
+  const collect = () => sendTabMessageWithRetry(tabId, { type, runId }, timeoutMs, undefined, signal);
   let response = await collect();
   if (!response || (!response.ok && /HTTP\s*(?:401|403)/i.test(String(response.message || '')))) {
-    await reloadPlatformTab(tabId, 45000);
-    await ensureWxtBackendReady(tabId, targetUrl, 75000);
+    await reloadPlatformTab(tabId, 45000, signal);
+    await ensureWxtBackendReady(tabId, targetUrl, 75000, signal);
+    if (signal) throwIfProjectTaskCancelled(signal);
     await injectScripts(tabId, [
       { files: ['wxt-report-page-hook.js', 'wxt-report-response-hook.js'], world: 'MAIN' },
       { files: ['wxt-report-trace.js'] },
@@ -3884,21 +3928,25 @@ async function runBusinessDefenseDmp(options) {
   const expectedRoles = targets.filter(({ key }) => (
     options?.requireXiaohongshu !== false || !['xhs', 'xhsVisit'].includes(key)
   )).map(({ key }) => key);
+  const signal = options && options.signal;
+  if (signal) throwIfProjectTaskCancelled(signal);
   const configuredCategory = await resolveStoreDmpCategory(
     options && options.storeId,
     options && options.dmpCategory
   );
+  if (signal) throwIfProjectTaskCancelled(signal);
   const tabId = await openOrReuseTab(BUSINESS_DEFENSE_DMP_URL, ['*://dmp.taobao.com/*']);
-  await waitTabComplete(tabId, 45000);
-  await reloadPlatformTab(tabId, 45000);
-  await waitMilliseconds(350);
+  await waitTabComplete(tabId, 45000, signal);
+  await reloadPlatformTab(tabId, 45000, signal);
+  await (signal ? waitMillisecondsWithSignal(350, signal) : waitMilliseconds(350));
   await injectScripts(tabId, [
     { files: ['dmp-assets-rules.js'], world: 'MAIN' },
   ]);
 
   let results;
+  let dmpTimeoutId = null;
   try {
-    results = await chrome.scripting.executeScript({
+    const execution = chrome.scripting.executeScript({
       target: { tabId },
       world: 'MAIN',
       func: async (taskOptions) => {
@@ -3917,8 +3965,20 @@ async function runBusinessDefenseDmp(options) {
         maxChartAttempts: 3,
       }],
     });
+    const timed = Promise.race([
+      execution,
+      new Promise((resolve, reject) => {
+        dmpTimeoutId = setTimeout(() => {
+          reject(new Error('达摩盘实时取数超时，请确认达摩盘页面已登录且网络正常。'));
+        }, 180000);
+      }),
+    ]);
+    results = await (signal ? raceWithProjectTaskSignal(timed, signal) : timed);
   } catch (error) {
+    if (signal && isProjectTaskCancellation(error, signal)) throw projectTaskCancellationError(error);
     throw new Error('DMP 实时取数脚本执行失败：' + (error && error.message ? error.message : String(error)));
+  } finally {
+    if (dmpTimeoutId !== null) clearTimeout(dmpTimeoutId);
   }
 
   const scriptResult = results && results[0] && results[0].result;
@@ -4392,7 +4452,7 @@ async function runContentDiagnosisReport(options) {
       platform: 'guanghe',
       name: '光合渠道与资产诊断',
       run: async () => {
-        const detail = await runBusinessDefenseGuanghe({ metricsOnly: false });
+        const detail = await runBusinessDefenseGuanghe({ metricsOnly: false, signal });
         const snapshot = detail && detail.snapshot;
         if (!snapshot || snapshot.schema !== 9 || !Array.isArray(snapshot.rows)) {
           throw new Error('光合未保存完整渠道与资产视角快照。');
@@ -4408,8 +4468,8 @@ async function runContentDiagnosisReport(options) {
       platform: 'wxt',
       name: '万相台营销场景报告',
       run: async () => {
-        wxtTabId = await prepareContentDiagnosisWxtTab('marketing');
-        const detail = await runContentDiagnosisWxtSection(wxtTabId, runId, 'marketing');
+        wxtTabId = await prepareContentDiagnosisWxtTab('marketing', signal);
+        const detail = await runContentDiagnosisWxtSection(wxtTabId, runId, 'marketing', signal);
         report.wxtMarketing = detail;
         return detail;
       },
@@ -4419,8 +4479,8 @@ async function runContentDiagnosisReport(options) {
       platform: 'wxt',
       name: '万相台短视频诊断',
       run: async () => {
-        wxtTabId = await prepareContentDiagnosisWxtTab('shortVideo');
-        const detail = await runContentDiagnosisWxtSection(wxtTabId, runId, 'shortVideo');
+        wxtTabId = await prepareContentDiagnosisWxtTab('shortVideo', signal);
+        const detail = await runContentDiagnosisWxtSection(wxtTabId, runId, 'shortVideo', signal);
         report.wxtShortVideo = detail;
         return detail;
       },
@@ -4434,6 +4494,7 @@ async function runContentDiagnosisReport(options) {
           requireXiaohongshu: selectedXhsPlatforms.length > 0,
           storeId: options && options.storeId,
           dmpCategory: options && options.dmpCategory,
+          signal,
         });
         if (!detail || !detail.snapshot || !Array.isArray(detail.snapshot.results)) {
           throw new Error('DMP 未保存本次人群画像快照。');

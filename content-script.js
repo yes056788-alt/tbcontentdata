@@ -61,6 +61,16 @@
   let channelDiagnosisSnapshotKey = '';
   let channelDiagnosisSilent = false;
   let channelDiagnosisMetricsOnly = false;
+  const channelDiagnosisWaiters = new Set();
+
+  function notifyChannelDiagnosisWaiters(outcome) {
+    if (!channelDiagnosisWaiters.size) return;
+    const waiters = Array.from(channelDiagnosisWaiters);
+    channelDiagnosisWaiters.clear();
+    waiters.forEach((notify) => {
+      try { notify(outcome); } catch (error) {}
+    });
+  }
   let channelReportRows = [];
   let channelReportFilterContext = {};
   let channelReportView = 'channel';
@@ -294,6 +304,7 @@
       channelDiagnosisSilent = false;
       channelDiagnosisMetricsOnly = false;
       channelDiagnosisSnapshotKey = '';
+      notifyChannelDiagnosisWaiters({ ok: true, snapshot, metricsOnly });
       if (shouldRender) channelRenderReport(rows, filterContext, { fromSnapshot: false });
       return;
     }
@@ -311,9 +322,11 @@
       channelDiagnosisSilent = false;
       channelDiagnosisMetricsOnly = false;
       channelDiagnosisSnapshotKey = '';
+      const errorMessage = event.data && event.data.message || '渠道接口数据读取失败。';
+      notifyChannelDiagnosisWaiters({ ok: false, message: errorMessage });
       if (shouldRender) {
         channelShowPanel('光合渠道诊断',
-          '<p class="ghc-warning">' + escapeHtml(event.data.message || '渠道接口数据读取失败。') + '</p>');
+          '<p class="ghc-warning">' + escapeHtml(errorMessage) + '</p>');
       }
       return;
     }
@@ -328,12 +341,13 @@
       const visibleFilters = collectVisibleFilters();
       const metricsOnly = message.metricsOnly === true;
       const snapshotKey = channelBuildSnapshotKey(visibleFilters, metricsOnly);
+      const pending = waitForChannelSnapshot(snapshotKey, Number(message.timeoutMs) || 120000, metricsOnly);
       runChannelDiagnosis({
         force: true,
         silent: message.silent === true,
         metricsOnly,
       });
-      waitForChannelSnapshot(snapshotKey, Number(message.timeoutMs) || 120000, metricsOnly)
+      pending
         .then(sendResponse)
         .catch((error) => sendResponse({
           ok: false,
@@ -1692,6 +1706,10 @@
       const shouldRender = !channelDiagnosisSilent;
       channelDiagnosisSilent = false;
       channelDiagnosisMetricsOnly = false;
+      notifyChannelDiagnosisWaiters({
+        ok: false,
+        message: '渠道接口取数超时，请刷新资产总览后重试。',
+      });
       if (shouldRender) {
         channelShowPanel('光合渠道诊断',
           '<p class="ghc-warning">渠道接口取数超时，请刷新资产总览后重试。</p>');
@@ -1706,7 +1724,10 @@
   }
 
   function runChannelDiagnosis(options) {
-    if (channelDiagnosisRunning) return;
+    if (channelDiagnosisRunning) {
+      if (!(options && options.force) || channelDiagnosisTimeout) return;
+      channelDiagnosisRunning = false;
+    }
     channelDiagnosisRunning = true;
     channelDiagnosisSilent = Boolean(options && options.silent);
     channelDiagnosisMetricsOnly = Boolean(options && options.metricsOnly);
@@ -1768,22 +1789,60 @@
   function waitForChannelSnapshot(snapshotKey, timeoutMs, metricsOnly) {
     return new Promise((resolve) => {
       const startedAt = Date.now();
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(timer);
+        channelDiagnosisWaiters.delete(onOutcome);
+        resolve(result);
+      };
+      const isComplete = (snapshot) => (
+        metricsOnly
+          ? channelBusinessMetricsComplete(snapshot)
+          : channelSnapshotComplete(snapshot)
+      );
+      const onOutcome = (outcome) => {
+        if (!outcome) return;
+        if (outcome.ok === false) {
+          finish({
+            ok: false,
+            message: outcome.message || '光合渠道诊断取数失败。',
+          });
+          return;
+        }
+        const snapshot = outcome.snapshot;
+        if (snapshot && isComplete(snapshot)) {
+          finish({ ok: true, snapshot });
+        } else {
+          finish({
+            ok: false,
+            message: '光合渠道诊断已返回，但关键指标不完整。',
+          });
+        }
+      };
+      channelDiagnosisWaiters.add(onOutcome);
       const timer = setInterval(() => {
-        chrome.storage.local.get(['gh_channel_snapshot'], (data) => {
-          const snapshot = data && data.gh_channel_snapshot;
-          const complete = metricsOnly
-            ? channelBusinessMetricsComplete(snapshot)
-            : channelSnapshotComplete(snapshot);
-          if (snapshot && snapshot.key === snapshotKey && complete) {
-            clearInterval(timer);
-            resolve({ ok: true, snapshot });
-            return;
-          }
-          if (Date.now() - startedAt > timeoutMs) {
-            clearInterval(timer);
-            resolve({ ok: false, message: '光合渠道诊断取数超时。' });
-          }
-        });
+        if (Date.now() - startedAt > timeoutMs) {
+          finish({ ok: false, message: '光合渠道诊断取数超时。' });
+          return;
+        }
+        try {
+          chrome.storage.local.get(['gh_channel_snapshot'], (data) => {
+            if (settled) return;
+            try {
+              if (chrome.runtime.lastError) return;
+            } catch (error) {
+              return;
+            }
+            const snapshot = data && data.gh_channel_snapshot;
+            if (snapshot && snapshot.key === snapshotKey && isComplete(snapshot)) {
+              finish({ ok: true, snapshot });
+            }
+          });
+        } catch (error) {
+          finish({ ok: false, message: '光合渠道快照读取失败，请刷新页面后重试。' });
+        }
       }, 1000);
     });
   }

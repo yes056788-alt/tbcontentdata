@@ -1707,25 +1707,162 @@
       return null;
     }
 
+    const PERIOD_BUTTON_LABELS = ['日', '7日', '30日'];
+    const PERIOD_GROUP_LABELS = ['日', '7日', '30日', '自定义', '更多'];
+
+    function isInsideExtensionUi(element) {
+      if (!element || typeof element.closest !== 'function') return false;
+      return Boolean(element.closest('#gh-channel-panel,#gh-channel-trigger-btn,[id^="gh-analysis"]'));
+    }
+
+    function periodClickTarget(element, container) {
+      let current = element;
+      while (current && current !== container && current !== document.body) {
+        const tag = String(current.tagName || '').toLowerCase();
+        const role = String(current.getAttribute && current.getAttribute('role') || '').toLowerCase();
+        if (['button', 'label', 'a'].includes(tag) || ['radio', 'tab', 'button'].includes(role)) {
+          return current;
+        }
+        if (current.parentElement === container) return current;
+        current = current.parentElement;
+      }
+      return element;
+    }
+
+    function periodGroupControls() {
+      const legacy = Array.from(document.querySelectorAll('div[class*="radioBtn"]')).filter(element => (
+        channelVisible(element) &&
+        !isInsideExtensionUi(element) &&
+        PERIOD_BUTTON_LABELS.includes(channelNormalize(element.textContent))
+      ));
+      if (legacy.length >= 2 && legacy.some(element => channelNormalize(element.textContent) === '30日')) {
+        const map = new Map();
+        for (const element of legacy) {
+          const text = channelNormalize(element.textContent);
+          if (!map.has(text)) map.set(text, element);
+        }
+        return map;
+      }
+
+      const rawCandidates = Array.from(document.querySelectorAll(
+        'button,label,a,[role="radio"],[role="tab"],[role="button"],li,div,span'
+      )).filter(element => {
+        if (!channelVisible(element) || isInsideExtensionUi(element)) return false;
+        const text = channelNormalize(element.textContent);
+        if (!PERIOD_GROUP_LABELS.includes(text)) return false;
+        if (element.children && element.children.length > 3) return false;
+        return true;
+      });
+
+      const leafCandidates = rawCandidates.filter(element => (
+        !rawCandidates.some(other => other !== element && element.contains(other))
+      ));
+
+      const groups = new Map();
+      for (const candidate of leafCandidates) {
+        const text = channelNormalize(candidate.textContent);
+        let ancestor = candidate.parentElement;
+        for (let depth = 0; depth < 5 && ancestor && ancestor !== document.body; depth += 1) {
+          if (!groups.has(ancestor)) groups.set(ancestor, new Map());
+          const groupMap = groups.get(ancestor);
+          if (!groupMap.has(text)) {
+            groupMap.set(text, periodClickTarget(candidate, ancestor));
+          }
+          ancestor = ancestor.parentElement;
+        }
+      }
+
+      const ranked = Array.from(groups.entries())
+        .filter(([, map]) => map.has('30日') && (map.has('7日') || map.has('日')) && map.size >= 2)
+        .sort(([leftContainer, leftMap], [rightContainer, rightMap]) => {
+          const leftScore = PERIOD_BUTTON_LABELS.filter(label => leftMap.has(label)).length;
+          const rightScore = PERIOD_BUTTON_LABELS.filter(label => rightMap.has(label)).length;
+          if (rightScore !== leftScore) return rightScore - leftScore;
+          const leftRect = leftContainer.getBoundingClientRect();
+          const rightRect = rightContainer.getBoundingClientRect();
+          return (leftRect.width * leftRect.height) - (rightRect.width * rightRect.height);
+        });
+
+      return ranked.length ? ranked[0][1] : new Map();
+    }
+
     function periodControl(period) {
-      return Array.from(document.querySelectorAll('div[class*="radioBtn"]')).find(element => (
-        channelVisible(element) && channelNormalize(element.textContent) === period
-      )) || null;
+      const controls = periodGroupControls();
+      return controls.get(channelNormalize(period)) || null;
+    }
+
+    function hasActivePeriodSignal(element) {
+      if (!element) return false;
+      const nodes = [element];
+      if (element.parentElement) nodes.push(element.parentElement);
+      if (typeof element.querySelector === 'function') {
+        const radio = element.querySelector('input[type="radio"]');
+        if (radio) {
+          if (radio.checked === true) return true;
+          nodes.push(radio);
+        }
+      }
+      for (const node of nodes) {
+        if (!node || typeof node.getAttribute !== 'function') continue;
+        if (node.checked === true) return true;
+        if (
+          node.getAttribute('aria-checked') === 'true' ||
+          node.getAttribute('aria-pressed') === 'true' ||
+          node.getAttribute('aria-selected') === 'true' ||
+          node.getAttribute('data-active') === 'true' ||
+          node.getAttribute('data-checked') === 'true'
+        ) {
+          return true;
+        }
+        const cls = String(node.className || '');
+        if (/(?:radioActive|(?<![a-z])(?:active|selected|checked|current|is-active|is-checked|next-selected|next-checked|btn-primary)(?![a-z]))/i.test(cls) &&
+            !/(?:inactive|unselected|unchecked)/i.test(cls)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function periodFromDateRangeText(text) {
+      const matched = String(text || '').match(/(\d{4})\.(\d{2})\.(\d{2})\s*-\s*(\d{4})\.(\d{2})\.(\d{2})/);
+      if (!matched) return '';
+      const start = Date.UTC(Number(matched[1]), Number(matched[2]) - 1, Number(matched[3]));
+      const end = Date.UTC(Number(matched[4]), Number(matched[5]) - 1, Number(matched[6]));
+      const diffDays = Math.round((end - start) / 86400000);
+      if (diffDays === 0) return '日';
+      if (diffDays >= 5 && diffDays <= 7) return '7日';
+      if (diffDays >= 27 && diffDays <= 31) return '30日';
+      return '';
     }
 
     function selectedPeriod() {
-      const selected = Array.from(document.querySelectorAll('div[class*="radioBtn"]')).find(element => (
-        channelVisible(element) &&
-        /radioActive/i.test(String(element.className || '')) &&
-        ['日', '7日', '30日'].includes(channelNormalize(element.textContent))
-      ));
-      return selected ? channelNormalize(selected.textContent) : '';
+      const controls = periodGroupControls();
+      const entries = PERIOD_BUTTON_LABELS
+        .map(label => [label, controls.get(label)])
+        .filter(([, element]) => Boolean(element));
+      for (const [label, element] of entries) {
+        if (hasActivePeriodSignal(element)) return label;
+      }
+      if (entries.length >= 3 && typeof window.getComputedStyle === 'function') {
+        const signatures = entries.map(([label, element]) => {
+          const style = window.getComputedStyle(element);
+          const signature = [style.color, style.borderTopColor, style.backgroundColor].join('|');
+          return { label, signature };
+        });
+        const counts = new Map();
+        for (const item of signatures) {
+          counts.set(item.signature, (counts.get(item.signature) || 0) + 1);
+        }
+        const unique = signatures.filter(item => counts.get(item.signature) === 1);
+        if (unique.length === 1) return unique[0].label;
+      }
+      return periodFromDateRangeText(selectedDateRange());
     }
 
     function selectedDateRange() {
       const pattern = /\d{4}\.\d{2}\.\d{2}\s*-\s*\d{4}\.\d{2}\.\d{2}/;
       const element = Array.from(document.querySelectorAll('div,span'))
-        .find(node => channelVisible(node) && node.children.length <= 2 && pattern.test(node.textContent || ''));
+        .find(node => channelVisible(node) && !isInsideExtensionUi(node) && node.children.length <= 2 && pattern.test(node.textContent || ''));
       const matched = element && String(element.textContent || '').match(pattern);
       return matched ? matched[0].replace(/\s+/g, ' ') : '';
     }
@@ -1762,12 +1899,32 @@
 
     async function selectPeriod(period) {
       if (selectedPeriod() === period) return;
-      const control = periodControl(period);
+      let control = periodControl(period);
+      const waitStartedAt = Date.now();
+      while (!control && Date.now() - waitStartedAt < 6000) {
+        await channelSleep(200);
+        if (selectedPeriod() === period) return;
+        control = periodControl(period);
+      }
       if (!control) throw new Error('未找到光合资产总览的“' + period + '”统计周期。');
-      control.click();
+      const clickOnce = (node) => {
+        if (!node) return;
+        node.click();
+        const radio = typeof node.querySelector === 'function' ? node.querySelector('input[type="radio"]') : null;
+        if (radio && radio !== node && radio.checked !== true) {
+          try { radio.click(); } catch (error) {}
+        }
+      };
+      clickOnce(control);
       const startedAt = Date.now();
+      let retried = false;
       while (Date.now() - startedAt < 8000 && selectedPeriod() !== period) {
         await channelSleep(180);
+        if (!retried && Date.now() - startedAt >= 2000) {
+          retried = true;
+          const fresh = periodControl(period) || control;
+          clickOnce(fresh);
+        }
       }
       if (selectedPeriod() !== period) {
         throw new Error('光合资产总览未能切换到“' + period + '”统计周期。');

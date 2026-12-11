@@ -115,7 +115,7 @@ assert.doesNotMatch(flowMarkup[1], /diagnosis-kpis/);
 
 assert.doesNotMatch(bridge, /startContentDiagnosisReport|BUSINESS_DEFENSE_GENERATE_CONTENT_REPORT/);
 assert.match(bridge, /projectTasks/);
-assert.match(background, /runBusinessDefenseGuanghe\(\{ metricsOnly: false \}\)/);
+assert.match(background, /runBusinessDefenseGuanghe\(\{ metricsOnly: false(?:,\s*signal)? \}\)/);
 assert.match(background, /CONTENT_DIAGNOSIS_WXT_SHORT_URL/);
 assert.match(background, /WXT_GENERATE_MARKETING_REPORT_SNAPSHOT/);
 assert.match(background, /WXT_GENERATE_SHORT_VIDEO_REPORT_SNAPSHOT/);
