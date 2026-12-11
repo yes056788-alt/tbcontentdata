@@ -500,6 +500,25 @@
     return btoa(binary);
   }
 
+  async function decryptVaultWithSessionKey(encryptedRecord, encodedSessionKey) {
+    const record = sanitizeEncryptedVault(encryptedRecord);
+    const sessionKey = sanitizeVaultSessionKey(encodedSessionKey);
+    const key = await crypto.subtle.importKey(
+      'raw',
+      base64Bytes(sessionKey),
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt']
+    );
+    const decrypted = await crypto.subtle.decrypt({
+      name: 'AES-GCM',
+      iv: base64Bytes(record.cipher.iv),
+      additionalData: new TextEncoder().encode('taobao-account-vault-v1'),
+    }, key, base64Bytes(record.cipher.data));
+    const parsed = JSON.parse(new TextDecoder().decode(decrypted));
+    return sanitizeAccountSessionVault(parsed);
+  }
+
   async function encryptVaultWithSessionKey(value, encryptedRecord, encodedSessionKey) {
     const record = sanitizeEncryptedVault(encryptedRecord);
     const sessionKey = sanitizeVaultSessionKey(encodedSessionKey);
@@ -1969,31 +1988,53 @@
       return base;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TEAM_VAULT_START_AUTH_TIMEOUT_MS);
-    try {
-      const sessionResponse = await fetch(location.origin + '/api/session', {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        redirect: 'error',
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      });
-      if (!sessionResponse || !sessionResponse.ok) return base;
-      const session = await sessionResponse.json().catch(() => null);
-      if (!teamSessionAllowsVaultTasks(session)) return base;
-      return {
-        ok: true,
-        nonce,
-        vaultScopeId: requestedScopeId,
-        checkedAt: Date.now(),
-      };
-    } catch (error) {
-      return base;
-    } finally {
-      clearTimeout(timer);
+    const maxAttempts = 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), TEAM_VAULT_START_AUTH_TIMEOUT_MS);
+      try {
+        const sessionResponse = await fetch(location.origin + '/api/session', {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          redirect: 'error',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+        if (!sessionResponse) {
+          if (attempt < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            continue;
+          }
+          return base;
+        }
+        if (!sessionResponse.ok) {
+          const status = Number(sessionResponse.status) || 0;
+          if ((status === 502 || status === 503 || status === 504) && attempt < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            continue;
+          }
+          return base;
+        }
+        const session = await sessionResponse.json().catch(() => null);
+        if (!teamSessionAllowsVaultTasks(session)) return base;
+        return {
+          ok: true,
+          nonce,
+          vaultScopeId: requestedScopeId,
+          checkedAt: Date.now(),
+        };
+      } catch (error) {
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+        return base;
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    return base;
   }
 
   if (chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === 'function') {
@@ -2630,11 +2671,12 @@
           vaultLockEpoch: vaultContext.vaultLockEpoch,
         };
       }
+      const expectedFingerprint = await encryptedVaultFingerprint(record);
       const response = await runtimeMessage({
         type: 'ACCOUNT_SESSION_GET_MANAGEMENT',
         source: 'business-defense-web-tool',
         expectedVaultScopeId: vaultContext.vaultScopeId,
-        expectedVaultFingerprint: await encryptedVaultFingerprint(record),
+        expectedVaultFingerprint: expectedFingerprint,
       });
       if (!response || response.ok === false) {
         throw new Error(response && response.message || '账号库会话恢复失败。');
@@ -2642,6 +2684,38 @@
       const management = response.management && typeof response.management === 'object'
         ? response.management
         : null;
+      if (!management && response.fingerprintMismatch && response.vaultSessionKey) {
+        try {
+          const refreshedVault = await decryptVaultWithSessionKey(record, response.vaultSessionKey);
+          const sessionEpoch = Number.isSafeInteger(Number(response.vaultLockEpoch))
+            ? Number(response.vaultLockEpoch)
+            : vaultContext.vaultLockEpoch;
+          const synced = await runtimeMessage({
+            type: 'ACCOUNT_SESSION_SET',
+            source: 'business-defense-web-tool',
+            vaultScopeId: vaultContext.vaultScopeId,
+            vaultLockEpoch: sessionEpoch,
+            vaultFingerprint: expectedFingerprint,
+            vaultSessionKey: sanitizeVaultSessionKey(response.vaultSessionKey),
+            vault: refreshedVault,
+          });
+          if (synced && synced.ok !== false) {
+            return {
+              unlocked: true,
+              vaultScopeId: vaultContext.vaultScopeId,
+              vaultLockEpoch: sessionEpoch,
+              unlockedAt: Date.now(),
+              vault: refreshedVault,
+            };
+          }
+        } catch (error) {}
+        const lock = await lockAccountVaultSession();
+        return {
+          unlocked: false,
+          vaultScopeId: vaultContext.vaultScopeId,
+          vaultLockEpoch: lock.vaultLockEpoch,
+        };
+      }
       return management ? {
         unlocked: true,
         vaultScopeId: management.vaultScopeId,

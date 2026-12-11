@@ -72,8 +72,8 @@
   const SYNC_KEYS = new Set([VAULT_KEY, DIRECTORY_KEY, RUN_INDEX_KEY]);
   const TEAM_ORIGIN = 'https://tbdata.aizicheng.com';
   const TEAM_VAULT_SCOPE_ID = 'team:https://tbdata.aizicheng.com';
-  const TEAM_SESSION_HEARTBEAT_MS = 30000;
-  const TEAM_SESSION_HEARTBEAT_TIMEOUT_MS = 8000;
+  const TEAM_SESSION_HEARTBEAT_MS = 60000;
+  const TEAM_SESSION_HEARTBEAT_TIMEOUT_MS = 15000;
   const TEAM_VAULT_LOCK_RETRY_INITIAL_MS = 1000;
   const TEAM_VAULT_LOCK_RETRY_MAX_MS = 30000;
   const pendingBridgeRequests = new Map();
@@ -975,6 +975,12 @@
     return attempt;
   }
 
+  function isAuthRevocationError(error) {
+    if (!error || typeof error !== 'object') return false;
+    const status = Number(error.status);
+    return status === 401 || status === 403 || error.code === 'TEAM_VAULT_SESSION_REVOKED';
+  }
+
   function assertActiveTeamVaultSession(value) {
     const source = unwrapResponse(value);
     const session = isPlainObject(source) ? source : {};
@@ -985,7 +991,9 @@
     if (member.status !== 'active' || session.mustChangePassword !== false ||
         !['owner', 'admin', 'operator'].includes(role) || memberRole !== role ||
         permissions.canReadVault !== true || permissions.canWriteRuns !== true) {
-      throw new Error('团队登录或账号库权限已失效。');
+      const error = new Error('团队登录或账号库权限已失效。');
+      error.code = 'TEAM_VAULT_SESSION_REVOKED';
+      throw error;
     }
     return session;
   }
@@ -1005,6 +1013,10 @@
     if (!teamSessionHeartbeatEnabled()) return;
     teamSessionHeartbeatTimer = setTimeout(() => {
       teamSessionHeartbeatTimer = 0;
+      if (typeof document !== 'undefined' && document && document.visibilityState === 'hidden') {
+        scheduleTeamSessionHeartbeat();
+        return;
+      }
       revalidateTeamSession().catch(() => {});
     }, TEAM_SESSION_HEARTBEAT_MS);
   }
@@ -1031,10 +1043,17 @@
         return { ok: true, checkedAt: Date.now() };
       } catch (error) {
         if (stopped) return { ok: true, skipped: true };
-        teamSessionHeartbeatRevoked = true;
-        clearTeamSessionHeartbeatTimer();
-        await lockRevokedTeamVault().catch(() => {});
-        throw error;
+        if (isAuthRevocationError(error)) {
+          teamSessionHeartbeatRevoked = true;
+          clearTeamSessionHeartbeatTimer();
+          await lockRevokedTeamVault().catch(() => {});
+          throw error;
+        }
+        return {
+          ok: false,
+          transient: true,
+          message: error && error.message ? error.message : '网络暂时波动，稍后重试团队会话检查。',
+        };
       } finally {
         clearTimeout(timeout);
         if (teamSessionHeartbeatController === controller) teamSessionHeartbeatController = null;

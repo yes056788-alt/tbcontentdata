@@ -216,7 +216,7 @@ assert.ok(bridgeContentScript);
 assert.ok(bridgeContentScript.matches.includes('http://127.0.0.1:3400/*'));
 assert.equal(bridgeContentScript.all_frames, true);
 assert.match(server, /frame-ancestors 'self'/);
-assert.equal(manifest.version, '2.37.79');
+assert.equal(manifest.version, '2.37.80');
 
 // Report-side configuration validation, save failures and historical result protection
 // are exercised by xhs-report-classification-settings.test.js.

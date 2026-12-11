@@ -8226,6 +8226,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         message.expectedVaultFingerprint
       );
       if (session && !management) {
+        const sessionKey = String(session.vaultSessionKey || '').trim();
+        const sameScope = session.vaultScopeId === expectedVaultScopeId;
+        if (sameScope && /^[A-Za-z0-9+/]{43}=$/.test(sessionKey)) {
+          sendResponse({
+            ok: true,
+            management: null,
+            fingerprintMismatch: true,
+            vaultSessionKey: sessionKey,
+            vaultLockEpoch: Number(session.vaultLockEpoch),
+          });
+          return;
+        }
         const vaultLockEpoch = await lockAccountManagementSession();
         sendResponse({ ok: true, management: null, locked: true, vaultLockEpoch });
         return;
