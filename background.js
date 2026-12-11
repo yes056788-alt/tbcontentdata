@@ -3293,7 +3293,8 @@ async function runGuangheCollectorOnTab(tabId, source, options) {
   const selfRow = snapshot && Array.isArray(snapshot.rows)
     ? snapshot.rows.find((row) => row.channel === '全部' && row.assetCode === 'self')
     : null;
-  if (!snapshot || !Number.isFinite(Number(snapshot.seedingGmvShare))) {
+  if (!snapshot || snapshot.seedingGmvShare === null || snapshot.seedingGmvShare === undefined ||
+      snapshot.seedingGmvShare === '' || !Number.isFinite(Number(snapshot.seedingGmvShare))) {
     throw new Error('光合已读取内容供给，但未找到30日“种草成交金额占比”。');
   }
   if (!selfRow || !Number.isFinite(Number(selfRow.publishedContents)) ||
@@ -4060,14 +4061,27 @@ async function runBusinessDefenseDmp(options) {
       : ['达摩盘实时取数未返回可用人数或画像数据，请确认达摩盘登录与账号权限。'];
     throw new Error(details.join('；'));
   }
-  const warnings = Array.from(new Set([
-    ...(Array.isArray(scriptResult.warnings) ? scriptResult.warnings : []),
+  const requireXhs = options?.requireXiaohongshu !== false;
+  const rawScriptWarnings = Array.isArray(scriptResult.warnings) ? scriptResult.warnings : [];
+  const isOptionalXhsWarning = (text) => (
+    !requireXhs &&
+    /^小红书(?:内容人群资产|进店人群)[：:]/.test(String(text || '').trim()) &&
+    /(?:星河项目没有可选项|暂无星河新版小红书渠道选项|没有可选的小红书营销产品|暂无小红书「)/.test(String(text || ''))
+  );
+  const blockingWarnings = Array.from(new Set([
+    ...rawScriptWarnings.filter((item) => !isOptionalXhsWarning(item)),
     ...(missingPortraitRoles.length ? ['未读取完整年龄与消费能力画像：' + missingPortraitRoles.join('、')] : []),
     ...(missingSizeRoles.length ? ['未返回覆盖人数：' + missingSizeRoles.join('、')] : []),
   ]));
-  snapshot.warnings = warnings;
+  const warnings = Array.from(new Set([
+    ...rawScriptWarnings,
+    ...(missingPortraitRoles.length ? ['未读取完整年龄与消费能力画像：' + missingPortraitRoles.join('、')] : []),
+    ...(missingSizeRoles.length ? ['未返回覆盖人数：' + missingSizeRoles.join('、')] : []),
+  ]));
+  snapshot.warnings = blockingWarnings;
+  snapshot.optionalWarnings = rawScriptWarnings.filter(isOptionalXhsWarning);
   snapshot.missingCrowds = missingRoles.map((role) => roleLabels[role] || role);
-  snapshot.partial = Boolean(missingRoles.length || warnings.length);
+  snapshot.partial = Boolean(missingRoles.length || blockingWarnings.length);
   await chrome.storage.local.set({ dmpPortraitSnapshotV1: snapshot });
   return {
     ok: true,
@@ -4075,7 +4089,8 @@ async function runBusinessDefenseDmp(options) {
     count: snapshotResults.length,
     partial: snapshot.partial,
     missingCrowds: snapshot.missingCrowds,
-    warnings,
+    warnings: blockingWarnings,
+    optionalWarnings: snapshot.optionalWarnings,
     created: [],
     visualCreated: [],
     snapshot,

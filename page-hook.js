@@ -1861,28 +1861,45 @@
 
     function selectedDateRange() {
       const pattern = /\d{4}\.\d{2}\.\d{2}\s*-\s*\d{4}\.\d{2}\.\d{2}/;
-      const element = Array.from(document.querySelectorAll('div,span'))
-        .find(node => channelVisible(node) && !isInsideExtensionUi(node) && node.children.length <= 2 && pattern.test(node.textContent || ''));
-      const matched = element && String(element.textContent || '').match(pattern);
-      return matched ? matched[0].replace(/\s+/g, ' ') : '';
+      const matches = Array.from(document.querySelectorAll('div,span'))
+        .filter(node => channelVisible(node) && !isInsideExtensionUi(node) && node.children.length <= 2 && pattern.test(node.textContent || ''))
+        .map(node => {
+          const text = String(node.textContent || '');
+          const matched = text.match(pattern);
+          const range = matched ? matched[0].replace(/\s+/g, ' ') : '';
+          const score = (text.includes('数据时间范围') ? 100 : 0) + (text.length <= 40 ? 20 : 0) + (periodFromDateRangeText(range) === '30日' ? 10 : 0);
+          return { range, score };
+        })
+        .filter(item => item.range)
+        .sort((left, right) => right.score - left.score);
+      return matches.length ? matches[0].range : '';
+    }
+
+    function seedingCardAccessible(element) {
+      if (!element) return false;
+      const style = window.getComputedStyle(element);
+      return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
     }
 
     function visibleSeedingGmvShare() {
       const labelPattern = /种草成交金额(?:占全店|占比全店|占比)/;
       const labels = Array.from(document.querySelectorAll('div,span,p,label'))
         .filter((element) => {
-          if (!channelVisible(element)) return false;
+          if (isInsideExtensionUi(element)) return false;
+          if (!channelVisible(element) && !seedingCardAccessible(element)) return false;
           const text = channelNormalize(element.textContent);
           return text.length <= 60 && labelPattern.test(text);
         })
         .sort((left, right) => {
           const leftRect = left.getBoundingClientRect();
           const rightRect = right.getBoundingClientRect();
-          return leftRect.width * leftRect.height - rightRect.width * rightRect.height;
+          const leftArea = (leftRect.width * leftRect.height) || 999999;
+          const rightArea = (rightRect.width * rightRect.height) || 999999;
+          return leftArea - rightArea;
         });
       for (const label of labels) {
         let container = label;
-        for (let depth = 0; depth < 5 && container && container !== document.body; depth += 1) {
+        for (let depth = 0; depth < 6 && container && container !== document.body; depth += 1) {
           const text = channelNormalize(container.innerText || container.textContent);
           if (text.length <= 500) {
             const matched = text.match(/种草成交金额(?:占全店|占比全店|占比)[^\d-]{0,24}(-?\d+(?:\.\d+)?)%/);
@@ -1897,8 +1914,27 @@
       return null;
     }
 
+    async function waitForVisibleSeedingGmvShare(maxWaitMs) {
+      const startedAt = Date.now();
+      const budget = Math.max(0, Number(maxWaitMs) || 5000);
+      while (Date.now() - startedAt < budget) {
+        const value = visibleSeedingGmvShare();
+        if (Number.isFinite(value)) return value;
+        await channelSleep(250);
+      }
+      return visibleSeedingGmvShare();
+    }
+
     async function selectPeriod(period) {
-      if (selectedPeriod() === period) return;
+      if (selectedPeriod() === period) {
+        if (period === '30日' && periodFromDateRangeText(selectedDateRange()) !== '30日') {
+          const rangeWaitStart = Date.now();
+          while (Date.now() - rangeWaitStart < 4000 && periodFromDateRangeText(selectedDateRange()) !== '30日') {
+            await channelSleep(200);
+          }
+        }
+        return;
+      }
       let control = periodControl(period);
       const waitStartedAt = Date.now();
       while (!control && Date.now() - waitStartedAt < 6000) {
@@ -1928,6 +1964,12 @@
       }
       if (selectedPeriod() !== period) {
         throw new Error('光合资产总览未能切换到“' + period + '”统计周期。');
+      }
+      if (period === '30日') {
+        const rangeWaitStart = Date.now();
+        while (Date.now() - rangeWaitStart < 5000 && periodFromDateRangeText(selectedDateRange()) !== '30日') {
+          await channelSleep(200);
+        }
       }
       // 周期变化会刷新整组指标，等待页面请求稳定后再逐个切换渠道。
       await channelSleep(1000);
@@ -2637,6 +2679,7 @@
           let supplyRange = null;
           // 展示口径取页面已确认的30天实际区间；接口中的 stat_date 可能是最新产出日。
           let diagnosisDateRange = selectedDateRange();
+          let capturedAllChannelShare = selectedChannel() === '全部' ? visibleSeedingGmvShare() : null;
           for (let index = 0; index < CHANNEL_DIAGNOSIS_LIST.length; index += 1) {
             const channel = CHANNEL_DIAGNOSIS_LIST[index];
             window.postMessage({
@@ -2648,8 +2691,22 @@
             await prepareChannelRequest(channel);
             const channelResult = await captureChannelMetrics(channel);
             rows.push.apply(rows, channelResult.rows);
-            if (!diagnosisDateRange && channelResult.dateRange) diagnosisDateRange = channelResult.dateRange;
+            if (channel === '全部' && !Number.isFinite(capturedAllChannelShare)) {
+              const domShare = await waitForVisibleSeedingGmvShare(2500);
+              if (Number.isFinite(domShare)) capturedAllChannelShare = domShare;
+            }
+            if (channelResult.dateRange && (
+              !diagnosisDateRange ||
+              (periodFromDateRangeText(diagnosisDateRange) !== '30日' &&
+                periodFromDateRangeText(channelResult.dateRange) === '30日')
+            )) {
+              diagnosisDateRange = channelResult.dateRange;
+            }
             if (!supplyRange && channelResult.supplyRange) supplyRange = channelResult.supplyRange;
+          }
+          if (periodFromDateRangeText(diagnosisDateRange) !== '30日') {
+            const latestRange = selectedDateRange();
+            if (periodFromDateRangeText(latestRange) === '30日') diagnosisDateRange = latestRange;
           }
           const supplyByAsset = await fetchSupplyMetrics(supplyRange);
           rows.forEach(row => {
@@ -2659,9 +2716,11 @@
           await restoreChannel('全部');
           await channelSleep(700);
           const overallRow = rows.find(row => row.channel === '全部' && row.assetCode === 'all');
-          const seedingGmvShare = overallRow && Number.isFinite(overallRow.seedingGmvShare)
+          let seedingGmvShare = overallRow && Number.isFinite(overallRow.seedingGmvShare)
             ? overallRow.seedingGmvShare
-            : visibleSeedingGmvShare();
+            : (Number.isFinite(capturedAllChannelShare)
+              ? capturedAllChannelShare
+              : await waitForVisibleSeedingGmvShare(5000));
           if (overallRow && Number.isFinite(seedingGmvShare)) {
             overallRow.seedingGmvShare = seedingGmvShare;
           }
