@@ -44,6 +44,7 @@ function loadPeriodHelpers(domConfig) {
     Set,
     String,
     setTimeout,
+    location: domConfig.location || { pathname: '/page/unify/asset-overview' },
     document: {
       body: domConfig.body || { tagName: 'BODY', children: [] },
       querySelectorAll(selector) {
@@ -218,4 +219,15 @@ test('background propagates cancellation signal and timeouts into guanghe, wxt a
   assert.match(background, /prepareContentDiagnosisWxtTab\('marketing',\s*signal\)/);
   assert.match(background, /runContentDiagnosisWxtSection\(wxtTabId,\s*runId,\s*'shortVideo',\s*signal\)/);
   assert.match(background, /达摩盘实时取数超时/);
+});
+
+test('selectPeriod fails fast with permission denied when redirected to sonToCreator', async () => {
+  const helpers = loadPeriodHelpers({
+    elements: [],
+    location: { pathname: '/page/settled/sonToCreator' },
+    body: { tagName: 'BODY', children: [], innerText: '当前子账号无运营权限' },
+  });
+  const startedAt = Date.now();
+  await assert.rejects(() => helpers.selectPeriod('30日'), /无运营权限/);
+  assert.ok(Date.now() - startedAt < 500, 'should fail immediately instead of waiting 25s');
 });

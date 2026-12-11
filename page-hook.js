@@ -1942,11 +1942,23 @@
       return fmt(start) + ' - ' + fmt(end);
     }
 
+    function isGuanghePermissionDeniedPage() {
+      if (/\/sonToCreator(?:\/|\?|$)/i.test(String(location.pathname || ''))) return true;
+      const bodyText = String(document.body && document.body.innerText || '').slice(0, 6000);
+      return /当前子账号无运营权限|暂无运营权限|无权访问|没有权限/.test(bodyText);
+    }
+
     async function selectPeriod(period) {
+      if (isGuanghePermissionDeniedPage()) {
+        throw new Error('当前子账号无运营权限，需要通过设置进入资产总览。');
+      }
       if (selectedPeriod() === period) {
         if (period === '30日' && periodFromDateRangeText(selectedDateRange()) !== '30日') {
           const rangeWaitStart = Date.now();
           while (Date.now() - rangeWaitStart < 10000 && periodFromDateRangeText(selectedDateRange()) !== '30日') {
+            if (isGuanghePermissionDeniedPage()) {
+              throw new Error('当前子账号无运营权限，需要通过设置进入资产总览。');
+            }
             await channelSleep(250);
           }
         }
@@ -1955,11 +1967,19 @@
       let control = periodControl(period);
       const waitStartedAt = Date.now();
       while (!control && Date.now() - waitStartedAt < 25000) {
+        if (isGuanghePermissionDeniedPage()) {
+          throw new Error('当前子账号无运营权限，需要通过设置进入资产总览。');
+        }
         await channelSleep(250);
         if (selectedPeriod() === period) return;
         control = periodControl(period);
       }
-      if (!control) throw new Error('未找到光合资产总览的“' + period + '”统计周期。');
+      if (!control) {
+        if (isGuanghePermissionDeniedPage()) {
+          throw new Error('当前子账号无运营权限，需要通过设置进入资产总览。');
+        }
+        throw new Error('未找到光合资产总览的“' + period + '”统计周期。');
+      }
       const clickOnce = (node) => {
         if (!node) return;
         node.click();
@@ -1994,7 +2014,19 @@
 
     async function selectChannelForRequest(channel) {
       if (selectedChannel() === channel) {
-        throw new Error('“' + channel + '”已是当前渠道，未触发新的接口请求。');
+        const alternatives = ['全部', '逛逛', '首猜', '搜索', '其他'].filter((item) => item !== channel);
+        let switchedAway = false;
+        for (const candidate of alternatives) {
+          await restoreChannel(candidate);
+          if (selectedChannel() !== channel) {
+            switchedAway = true;
+            await channelSleep(700);
+            break;
+          }
+        }
+        if (!switchedAway && selectedChannel() === channel) {
+          throw new Error('“' + channel + '”已是当前渠道，未触发新的接口请求。');
+        }
       }
       const control = channelControl();
       if (!control) throw new Error('未找到光合页面的“消费渠道”筛选控件。');
@@ -2011,10 +2043,18 @@
     }
 
     async function prepareChannelRequest(channel) {
+      const waitStart = Date.now();
+      while (!selectedChannel() && Date.now() - waitStart < 3000) {
+        await channelSleep(150);
+      }
       if (selectedChannel() !== channel) return;
       const temporaryChannel = CHANNEL_DIAGNOSIS_LIST.find(candidate => candidate !== channel) || '全部';
       await restoreChannel(temporaryChannel);
       if (selectedChannel() !== temporaryChannel) {
+        const fallbackChannel = ['全部', '逛逛', '搜索', '其他'].find(candidate => candidate !== channel && candidate !== temporaryChannel);
+        if (fallbackChannel) await restoreChannel(fallbackChannel);
+      }
+      if (selectedChannel() === channel) {
         throw new Error('无法临时切换消费渠道以刷新“' + channel + '”接口数据。');
       }
       // 等待临时渠道自身的请求结束，避免被下一次接口捕获混入。

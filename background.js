@@ -2988,14 +2988,36 @@ async function inspectGuangheAccess(tabId) {
     target: { tabId },
     func: () => {
       const text = String(document.body && document.body.innerText || '').slice(0, 30000);
+      const url = String(location.href || '');
+      const permissionDenied = /\/sonToCreator(?:\/|\?|$)/i.test(url) ||
+        /当前子账号无运营权限|暂无运营权限|无权访问|没有权限/.test(text);
+      const overviewReady = !permissionDenied && (
+        Boolean(document.querySelector('div[class*="radioBtn"]')) ||
+        (text.includes('核心数据') && (text.includes('种草成交金额') || text.includes('内容查看人数')))
+      );
       return {
-        url: location.href,
+        url,
         title: document.title,
-        permissionDenied: /当前子账号无运营权限|暂无运营权限|无权访问|没有权限/.test(text),
+        permissionDenied,
+        overviewReady,
       };
     },
   });
   return results && results[0] && results[0].result || {};
+}
+
+async function waitForGuangheAccessDecision(tabId, timeoutMs, signal) {
+  const deadline = Date.now() + Math.max(2000, Number(timeoutMs) || 15000);
+  let lastAccess = {};
+  while (Date.now() < deadline) {
+    if (signal) throwIfProjectTaskCancelled(signal);
+    try {
+      lastAccess = await inspectGuangheAccess(tabId);
+      if (lastAccess.permissionDenied || lastAccess.overviewReady) return lastAccess;
+    } catch (error) {}
+    await (signal ? waitMillisecondsWithSignal(450, signal) : waitMilliseconds(450));
+  }
+  return lastAccess;
 }
 
 async function tryGuangheSettingsRecovery(tabId) {
@@ -3591,8 +3613,7 @@ async function runBusinessDefenseGuanghe(options) {
     await waitTabComplete(tabId, 30000, signal);
     await reloadPlatformTab(tabId, 45000, signal);
     if (signal) throwIfProjectTaskCancelled(signal);
-    let access = await inspectGuangheAccess(tabId);
-    if (access.permissionDenied) {
+    const recoverViaSettings = async () => {
       const recovery = await tryGuangheSettingsRecovery(tabId);
       if (!recovery.ok) throw new Error(recovery.message || '光合账号无运营权限。');
       await (signal ? waitMillisecondsWithSignal(800, signal) : waitMilliseconds(800));
@@ -3605,10 +3626,24 @@ async function runBusinessDefenseGuanghe(options) {
         '淘宝光合（设置→内容数据→资产总览）',
         Object.assign({}, options || {}, { preferredFrameId: readyFrame.frameId, signal })
       );
+    };
+    let access = await waitForGuangheAccessDecision(tabId, 15000, signal);
+    if (access.permissionDenied) {
+      return recoverViaSettings();
     }
-    const result = await runGuangheCollectorOnTab(tabId, '淘宝光合', options);
-    rememberGuangheContext(tabId, null, false);
-    return result;
+    try {
+      const result = await runGuangheCollectorOnTab(tabId, '淘宝光合', options);
+      rememberGuangheContext(tabId, null, false);
+      return result;
+    } catch (error) {
+      if (signal && isProjectTaskCancellation(error, signal)) throw projectTaskCancellationError(error);
+      let postAccess = {};
+      try { postAccess = await inspectGuangheAccess(tabId); } catch (accessError) {}
+      if (postAccess.permissionDenied || /无运营权限|暂无运营权限|sonToCreator/i.test(String(error && error.message || ''))) {
+        return recoverViaSettings();
+      }
+      throw error;
+    }
   }, signal);
 }
 
@@ -5568,10 +5603,15 @@ async function loginXingheAccount(account, options) {
   }
 
   if (state.kind === 'rolePicker') {
-    const selection = await sendTabMessageWithRetry(tabId, {
-      type: 'XINGHE_SELECT_ROLE',
-      roleKeyword: account.roleKeyword,
-    }, 15000, { frameId: Number(state.frameId) || 0 }, signal);
+    let selection = null;
+    for (let roleAttempt = 0; roleAttempt < 3; roleAttempt += 1) {
+      selection = await sendTabMessageWithRetry(tabId, {
+        type: 'XINGHE_SELECT_ROLE',
+        roleKeyword: account.roleKeyword,
+      }, 15000, { frameId: Number(state.frameId) || 0 }, signal);
+      if (selection && selection.ok !== false) break;
+      await (signal ? waitMillisecondsWithSignal(1000, signal) : waitMilliseconds(1000));
+    }
     if (!selection || selection.ok === false) {
       throw batchError('ROLE_NOT_FOUND', '\u661f\u6cb3\u767b\u5f55\u8eab\u4efd\u9009\u62e9\u5931\u8d25。');
     }
@@ -5606,10 +5646,15 @@ async function loginXingheAccount(account, options) {
     checkXingheBlockingState(state, tabId);
     if (state.kind === 'rolePicker') {
       loginPageSince = null;
-      const selection = await sendTabMessageWithRetry(tabId, {
-        type: 'XINGHE_SELECT_ROLE',
-        roleKeyword: account.roleKeyword,
-      }, 15000, { frameId: Number(state.frameId) || 0 }, signal);
+      let selection = null;
+      for (let roleAttempt = 0; roleAttempt < 3; roleAttempt += 1) {
+        selection = await sendTabMessageWithRetry(tabId, {
+          type: 'XINGHE_SELECT_ROLE',
+          roleKeyword: account.roleKeyword,
+        }, 15000, { frameId: Number(state.frameId) || 0 }, signal);
+        if (selection && selection.ok !== false) break;
+        await (signal ? waitMillisecondsWithSignal(1000, signal) : waitMilliseconds(1000));
+      }
       if (!selection || selection.ok === false) {
         throw batchError('ROLE_NOT_FOUND', '\u661f\u6cb3\u767b\u5f55\u8eab\u4efd\u9009\u62e9\u5931\u8d25。');
       }
