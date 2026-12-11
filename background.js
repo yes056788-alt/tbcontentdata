@@ -3153,7 +3153,7 @@ async function clickGuangheMenuItem(tabId, label, timeoutMs, framePurpose, revea
             const candidates = findVisible(targetLabel);
             const item = candidates.map((element) => {
               // 展开事件绑定在子菜单标题，点击外层 li 不会向下触发标题的处理器。
-              const title = element.closest('[class*="submenu-title"],[class*="menu-title"],[class*="sub-menu-label"]');
+              const title = element.closest('[class*="submenu-title"],[class*="menu-title"],[class*="sub-menu-label"],div.next-menu-item');
               const control = element.closest('a,button,[role="button"],[role="menuitem"]');
               const target = title || (control && control.tagName !== 'LI' ? control : element);
               const rect = target.getBoundingClientRect();

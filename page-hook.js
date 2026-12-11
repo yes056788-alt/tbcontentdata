@@ -1914,12 +1914,37 @@
       return null;
     }
 
+    function ensureContentEffectTabVisible() {
+      const candidates = Array.from(document.querySelectorAll('div,span,button,a,li,[role="tab"]'))
+        .filter((element) => {
+          if (isInsideExtensionUi(element) || !channelVisible(element)) return false;
+          if (element.children && element.children.length > 2) return false;
+          return channelNormalize(element.textContent) === '内容效果';
+        })
+        .sort((left, right) => (left.children ? left.children.length : 0) - (right.children ? right.children.length : 0));
+      const tab = candidates[0];
+      if (!tab) return false;
+      const cls = String(tab.className || '') + ' ' + String(tab.parentElement && tab.parentElement.className || '');
+      if (/(?:active|selected|checked)/i.test(cls)) return false;
+      try {
+        tab.click();
+        return true;
+      } catch (error) {
+        return false;
+      }
+    }
+
     async function waitForVisibleSeedingGmvShare(maxWaitMs) {
       const startedAt = Date.now();
       const budget = Math.max(0, Number(maxWaitMs) || 5000);
+      let tabChecked = false;
       while (Date.now() - startedAt < budget) {
         const value = visibleSeedingGmvShare();
         if (Number.isFinite(value)) return value;
+        if (!tabChecked && Date.now() - startedAt >= 600) {
+          tabChecked = true;
+          ensureContentEffectTabVisible();
+        }
         await channelSleep(250);
       }
       return visibleSeedingGmvShare();
@@ -2741,7 +2766,7 @@
           // 展示口径取页面已确认的30天实际区间；接口中的 stat_date 可能是最新产出日。
           let diagnosisDateRange = selectedDateRange();
           let capturedAllChannelShare = selectedChannel() === '全部'
-            ? await waitForVisibleSeedingGmvShare(8000)
+            ? visibleSeedingGmvShare()
             : null;
           for (let index = 0; index < CHANNEL_DIAGNOSIS_LIST.length; index += 1) {
             const channel = CHANNEL_DIAGNOSIS_LIST[index];
@@ -2755,7 +2780,7 @@
             const channelResult = await captureChannelMetrics(channel);
             rows.push.apply(rows, channelResult.rows);
             if (channel === '全部' && !Number.isFinite(capturedAllChannelShare)) {
-              const domShare = await waitForVisibleSeedingGmvShare(5000);
+              const domShare = await waitForVisibleSeedingGmvShare(6000);
               if (Number.isFinite(domShare)) capturedAllChannelShare = domShare;
             }
             if (channelResult.dateRange && (
@@ -2788,7 +2813,14 @@
             ? overallRow.seedingGmvShare
             : (Number.isFinite(capturedAllChannelShare)
               ? capturedAllChannelShare
-              : await waitForVisibleSeedingGmvShare(10000));
+              : await waitForVisibleSeedingGmvShare(4000));
+          if (!Number.isFinite(seedingGmvShare)) {
+            await restoreChannel('首猜');
+            await channelSleep(800);
+            await restoreChannel('全部');
+            await channelSleep(1000);
+            seedingGmvShare = await waitForVisibleSeedingGmvShare(6000);
+          }
           if (overallRow && Number.isFinite(seedingGmvShare)) {
             overallRow.seedingGmvShare = seedingGmvShare;
           }
