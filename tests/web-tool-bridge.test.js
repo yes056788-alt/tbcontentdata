@@ -232,6 +232,7 @@ async function run() {
       ownBrandTerms: Array.from({ length: 200 }, (_, index) => `品牌 ${index}`),
       ownProductTerms: ['护腰床垫'],
       competitorTerms: ['慕思'],
+      semantic: { enabled: false },
       manualOverrides: [{
         id: 'override-1',
         scopeKey: 'store-1',
@@ -627,7 +628,7 @@ async function run() {
 
   send('startProjectTask', {
     taskType: 'report',
-    credentialMode: 'currentSession',
+    credentialMode: 'vault',
     platforms: ['juguang'],
     concurrentAccountTabs: 3,
     dateRange: { from: '2026-08-01', to: '2026-08-25' },
@@ -642,7 +643,7 @@ async function run() {
 
   send('startProjectTask', {
     taskType: 'report',
-    credentialMode: 'currentSession',
+    credentialMode: 'vault',
     platforms: ['juguang'],
     concurrentAccountTabs: 4,
     dateRange: { from: '2026-08-01', to: '2026-08-25' },
@@ -656,6 +657,15 @@ async function run() {
     '聚光只允许显式启用 2 或 3 个并发标签页');
 
   const runtimeCountBeforeInvalidCredentialMode = runtimeMessages.length;
+  send('startProjectTask', {
+    credentialMode: 'currentSession', platforms: ['pgy'],
+    dateRange: { from: '2026-08-01', to: '2026-08-25' },
+    store: { id: 'store-1', name: '一号店' },
+  }, 'project-task-session-bypass');
+  await settle();
+  assert.equal(runtimeMessages.length, runtimeCountBeforeInvalidCredentialMode);
+  assert.ok(posted.some(message => message.requestId === 'project-task-session-bypass' &&
+    message.ok === false && /账号库/.test(message.message)));
   send('startProjectTask', {
     taskType: 'report',
     credentialMode: 'legacy-default',
@@ -892,7 +902,7 @@ async function run() {
   const sessionSetMessage = runtimeMessages.find((message) => message.type === 'ACCOUNT_SESSION_SET');
   assert.ok(sessionSetMessage, JSON.stringify(posted.find((message) => message.requestId === 'session-set')));
   assert.equal(sessionSetMessage.vaultScopeId, 'local:tbcontentdata');
-  assert.equal(sessionSetMessage.vault.schema, 4);
+  assert.equal(sessionSetMessage.vault.schema, 5);
   assert.equal(sessionSetMessage.vault.accounts[0].username, bridgeUsernameSentinel);
   assert.equal(sessionSetMessage.vault.accounts[0].password, bridgePasswordSentinel);
   assert.equal(sessionSetMessage.vault.accounts[0].label, '一号店淘宝主账号');
@@ -903,6 +913,7 @@ async function run() {
   assert.deepEqual(JSON.parse(JSON.stringify(sessionSetMessage.vault.stores[0].credentialBindings)), {
     taobaoAccountId: 'account-1',
     xiaohongshuAccountId: 'account-xhs',
+    xiaohongshuAccountIds: ['account-xhs'],
   });
   assert.equal(sessionSetMessage.vault.stores[1].credentialBindings.taobaoAccountId, '');
   assert.equal(sessionSetMessage.vault.accounts[0].unexpected, undefined);

@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "淘宝内容诊断插件",
-  "version": "2.37.52",
+  "version": "2.37.78",
   "description": "为全链路取数网页提供淘宝经营及星河、蒲公英、聚光、灵犀后台取数能力",
-  "permissions": ["storage", "unlimitedStorage", "webRequest", "downloads", "tabs", "scripting", "webNavigation", "alarms"],
+  "permissions": ["storage", "unlimitedStorage", "webRequest", "downloads", "tabs", "scripting", "webNavigation", "alarms", "cookies"],
   "action": {
     "default_title": "淘宝全链路取数数据助手",
     "default_popup": "diagnosis-popup.html"

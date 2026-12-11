@@ -142,7 +142,12 @@
         let timer;
         let abortListener = null;
         const timeout = new Promise((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error(`XHS page request timeout after ${timeoutMs} ms.`)), timeoutMs);
+          timer = setTimeout(() => {
+            const error = new Error(`XHS page request timeout after ${timeoutMs} ms.`);
+            error.code = 'XHS_PAGE_REQUEST_TIMEOUT';
+            error.retryable = true;
+            reject(error);
+          }, timeoutMs);
         });
         const aborted = new Promise((_resolve, reject) => {
           if (!signal || typeof signal.addEventListener !== 'function') return;

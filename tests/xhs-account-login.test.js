@@ -109,8 +109,8 @@ test('PGY and Juguang enter their official products directly without a consumer-
     /www\.xiaohongshu\.com|\/explore(?:[/?"']|$)/,
   );
   assert.doesNotMatch(background, /XhsAccountLogin\.xhsLoginUrl|XHS_SHARED_LOGOUT_URL/);
-  assert.match(reportHtml, /蒲公英\s*\+\s*聚光用小红书账号分别直登/);
-  assert.match(reportHtml, /不先登录普通小红书网页/);
+  assert.match(reportHtml, /蒲公英、聚光每次先退出，再登录所选品牌账号后取数/);
+  assert.doesNotMatch(reportHtml, /先登录普通小红书网页/);
 });
 
 test('product pages are safe entry points but never receive vault credentials directly', async () => {
@@ -243,6 +243,25 @@ test('safe account metadata never contains the login username or password', () =
   assert.equal(credentialInMetadata.accountGroupName, '未分组');
   assert.equal(credentialInMetadata.storeGroupName, '未分组');
   assert.equal(credentialInMetadata.roleKeyword, '品牌');
+});
+
+test('schema 5 resolves every selected XHS login in order and migrates the legacy singleton', () => {
+  const vault = vaultFixture();
+  const legacy = accountLogin.resolveCredentialPlan(vault, { storeId: 'store-1', platforms: ['pgy'] });
+  assert.deepEqual(legacy.accounts.xiaohongshuAccounts.map(item => item.id), ['xhs-1']);
+  vault.schema = 5;
+  vault.accounts.push({ ...vault.accounts[1], id: 'xhs-2' });
+  vault.stores[0].credentialBindings.xiaohongshuAccountIds = ['xhs-2', 'xhs-1'];
+  const plan = accountLogin.resolveCredentialPlan(vault, { storeId: 'store-1', platforms: ['adstar', 'pgy', 'juguang'] });
+  assert.deepEqual(plan.accounts.xiaohongshuAccounts.map(item => item.id), ['xhs-2', 'xhs-1']);
+  assert.equal(plan.accounts.taobao.id, 'tb-1');
+  for (const invalid of [[], ['xhs-1', 'xhs-1'], ['xhs-1', 'missing']]) {
+    vault.stores[0].credentialBindings.xiaohongshuAccountIds = invalid;
+    assert.throws(() => accountLogin.resolveCredentialPlan(vault, { storeId: 'store-1', platforms: ['pgy'] }));
+  }
+  vault.stores[0].credentialBindings.xiaohongshuAccountIds = ['xhs-1', 'xhs-2'];
+  vault.accounts[2].storeId = 'other-store';
+  assert.throws(() => accountLogin.resolveCredentialPlan(vault, { storeId: 'store-1', platforms: ['pgy'] }), /不属于/);
 });
 
 test('XHS login page adapter detects current official email/password form and submits without logging secrets', async () => {
@@ -725,7 +744,8 @@ test('extension wiring and project orchestration expose explicit vault login mod
 });
 
 test('vault schema and account UI provide explicit per-store defaults shared by PGY and Juguang', () => {
-  assert.match(accountsPage, /schema:\s*4/);
+  assert.match(accountsPage, /schema:\s*5/);
+  assert.match(accountsPage, /xiaohongshuAccountIds/);
   assert.match(accountsPage, /credentialBindings/);
   assert.match(accountsHtml, /id="defaultCredentialField"/);
   assert.match(accountsHtml, /蒲公英\s*\+\s*聚光共用/);

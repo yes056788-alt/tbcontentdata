@@ -25,6 +25,11 @@
     'projectTasks',
     'projectTaskCancel',
     'xhsAnalysis',
+    'xhsMultiLoginAccountsV1',
+    'xhsVaultFreshLoginV1',
+    'xhsExplicitLogoutV1',
+    'xhsImmediateLogoutV1',
+    'xhsReportClassificationSettingsV1',
     'commentMonitor',
   ];
   const ACCOUNT_VAULT_KEY = 'taobaoAccountVaultV1';
@@ -658,6 +663,7 @@
       ownBrandTerms: classificationTerms(value.ownBrandTerms, 200, 64),
       ownProductTerms: classificationTerms(value.ownProductTerms, 200, 64),
       competitorTerms: classificationTerms(value.competitorTerms, 200, 64),
+      semantic: { enabled: Boolean(value.semantic && value.semantic.enabled === true) },
       manualOverrides,
       revision: classificationInteger(value.revision, 2147483647),
       updatedAt: classificationInteger(value.updatedAt),
@@ -871,6 +877,8 @@
       automatic,
       effective,
       appliedOverrideId: classificationArchiveId(item.appliedOverrideId, 96) || null,
+      ...(item.pendingReclassification === true ? { pendingReclassification: true,
+        configRevision: classificationArchiveId(item.configRevision, 64) } : {}),
     };
   }
 
@@ -906,7 +914,10 @@
     }
     const entries = [];
     const seenCacheKeys = new Set();
-    for (const raw of source.entries.slice(0, MAX_CLASSIFICATION_ARCHIVE_ENTRIES)) {
+    if (source.entries.length > MAX_CLASSIFICATION_ARCHIVE_ENTRIES) {
+      throw new Error('搜索词条目超过归档容量，未保存；请升级存储容量后重试。');
+    }
+    for (const raw of source.entries) {
       const entry = sanitizeClassificationArchiveEntry(raw);
       if (!entry || seenCacheKeys.has(entry.cacheKey)) continue;
       seenCacheKeys.add(entry.cacheKey);
@@ -921,6 +932,14 @@
       engine,
       generatedAt,
       entries,
+      ...(sanitizeStoreClassification(source.configuration) ? { configuration: sanitizeStoreClassification(source.configuration) } : {}),
+      semanticRun: {
+        candidateCount: classificationInteger(source.semanticRun && source.semanticRun.candidateCount),
+        attemptedCount: classificationInteger(source.semanticRun && source.semanticRun.attemptedCount),
+        classifiedCount: classificationInteger(source.semanticRun && source.semanticRun.classifiedCount),
+        deferredCount: classificationInteger(source.semanticRun && source.semanticRun.deferredCount),
+        errorCode: classificationArchiveId(source.semanticRun && source.semanticRun.errorCode, 64),
+      },
     };
     const serialized = JSON.stringify(archive);
     if (utf8ByteLength(serialized, MAX_CLASSIFICATION_ARCHIVE_BYTES) >
@@ -950,13 +969,14 @@
       );
   }
 
-  function xhsSnapshotWithSearchClassification(value, archive) {
+  function xhsSnapshotWithSearchClassification(value, archive, configuration) {
     const snapshot = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
     const pgy = snapshot.pgy && typeof snapshot.pgy === 'object' && !Array.isArray(snapshot.pgy)
       ? snapshot.pgy
       : {};
     return Object.assign({}, snapshot, {
-      pgy: Object.assign({}, pgy, { searchClassification: archive }),
+      pgy: Object.assign({}, pgy, archive ? { searchClassification: archive } : {},
+        configuration ? { classificationConfig: configuration } : {}),
     });
   }
 
@@ -1095,7 +1115,10 @@
         groupId: storeGroupIds.has(item.groupId) ? item.groupId : '',
         credentialBindings: {
           taobaoAccountId: cleanText(item.credentialBindings && item.credentialBindings.taobaoAccountId, 100),
-          xiaohongshuAccountId: cleanText(item.credentialBindings && item.credentialBindings.xiaohongshuAccountId, 100),
+         xiaohongshuAccountId: cleanText(item.credentialBindings && item.credentialBindings.xiaohongshuAccountId, 100),
+          xiaohongshuAccountIds: Array.isArray(item.credentialBindings && item.credentialBindings.xiaohongshuAccountIds)
+            ? item.credentialBindings.xiaohongshuAccountIds.slice() : item.credentialBindings && item.credentialBindings.xiaohongshuAccountId
+              ? [item.credentialBindings.xiaohongshuAccountId] : [],
         },
       };
     }).filter(Boolean);
@@ -1125,6 +1148,17 @@
     const accountsById = new Map(accounts.map((account) => [account.id, account]));
     stores.forEach((store) => {
       const bindings = store.credentialBindings;
+      let ids = bindings.xiaohongshuAccountIds;
+      if (Number(source.schema) < 5 && !Array.isArray((source.stores || []).find(item => item.id === store.id)?.credentialBindings?.xiaohongshuAccountIds)) {
+        ids = ids.filter(id => { const account = accountsById.get(id); return account && account.storeId === store.id && account.platform === 'xiaohongshu' && account.enabled !== false; });
+        bindings.xiaohongshuAccountIds = ids;
+      }
+      if (ids.length > 500 || new Set(ids).size !== ids.length || ids.some(id => {
+        const account = accountsById.get(id);
+        return typeof id !== 'string' || !account || account.storeId !== store.id ||
+          account.platform !== 'xiaohongshu' || account.enabled === false;
+      })) throw new Error('小红书账号列表包含无效、重复或停用的账号，请检查账号库。');
+      bindings.xiaohongshuAccountId = ids[0] || '';
       [['taobaoAccountId', 'taobao'], ['xiaohongshuAccountId', 'xiaohongshu']].forEach(([key, platform]) => {
         const account = accountsById.get(bindings[key]);
         if (!account || account.storeId !== store.id || account.platform !== platform || account.enabled === false) {
@@ -1133,7 +1167,7 @@
       });
     });
     return {
-      schema: 4,
+      schema: 5,
       accountGroups,
       storeGroups,
       stores,
@@ -1177,6 +1211,9 @@
     const credentialMode = cleanText(source.credentialMode, 32);
     if (!['vault', 'currentSession'].includes(credentialMode)) {
       throw new Error('请选择有效的登录方式。');
+    }
+    if (credentialMode === 'currentSession' && platforms.some(platform => ['pgy', 'juguang'].includes(platform))) {
+      throw new Error('蒲公英、聚光必须使用账号库：先退出，再登录所选品牌账号后取数。');
     }
     const concurrentAccountTabs = Number(source.concurrentAccountTabs);
     return {
@@ -2067,6 +2104,19 @@
       return { saved: true };
     }
     if (action === 'patchXhsSearchClassification') {
+      if (TEAM_DASHBOARD_ORIGINS.has(location.origin)) {
+        const response = await fetch(location.origin + '/api/session', {
+          credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+          signal: AbortSignal.timeout(10000),
+        });
+        const session = response.ok ? await response.json() : null;
+        const permissions = session && session.permissions;
+        if (!session || !session.member || session.member.status !== 'active' || session.mustChangePassword ||
+            !['owner', 'admin', 'operator'].includes(session.role) || session.member.role !== session.role ||
+            !permissions || permissions.canWriteRuns !== true || permissions.canWriteDirectory !== true) {
+          throw new Error('当前用户没有修改报告分类的权限，请重新登录或联系管理员。');
+        }
+      }
       const storeId = classificationArchiveText(payload && payload.storeId, 100, false);
       const analysisRunId = classificationArchiveText(
         payload && payload.analysisRunId, 120, false
@@ -2075,8 +2125,10 @@
       const requestedRunId = payload && payload.runId
         ? sanitizeRunId(payload.runId)
         : '';
-      const archive = sanitizeXhsSearchClassificationArchive(payload && payload.archive);
-      const initialKeys = ['xhsAnalysisSnapshotV1', STORE_RUN_INDEX_KEY];
+      const configuration = sanitizeStoreClassification(payload && payload.configuration);
+      const archive = payload && payload.archive ? sanitizeXhsSearchClassificationArchive(payload.archive) : null;
+      if (!archive && !configuration) throw new Error('缺少分类结果或配置。');
+      const initialKeys = ['xhsAnalysisSnapshotV1', STORE_RUN_INDEX_KEY, PROJECT_DIRECTORY_KEY];
       if (requestedRunId) initialKeys.push(STORE_RUN_KEY_PREFIX + requestedRunId);
       const stored = await chrome.storage.local.get(initialKeys);
       const runIndex = Array.isArray(stored[STORE_RUN_INDEX_KEY]) ? stored[STORE_RUN_INDEX_KEY] : [];
@@ -2121,9 +2173,26 @@
       }
       const updatedAt = Date.now();
       const writes = {};
+      const directory = sanitizeProjectDirectory(stored[PROJECT_DIRECTORY_KEY]);
+      const store = directory.stores.find(item => String(item.id) === storeId);
+      const targetSnapshot = matchedRuns.length ? matchedRuns[0].run.snapshots.xhsAnalysisSnapshotV1 : currentSnapshot;
+      const targetPgy = targetSnapshot && targetSnapshot.pgy || {};
+      const currentConfiguration = targetPgy.classificationConfig ||
+        targetPgy.searchClassification && targetPgy.searchClassification.configuration || store && store.classification || {};
+      if (payload && payload.expectedConfigRevision != null &&
+          Number(payload.expectedConfigRevision) !== (Number(currentConfiguration.revision) || 0)) {
+        throw new Error('分类配置已更新，旧请求未保存；请刷新当前报告后重试。');
+      }
+      if (configuration) {
+        if (!store) throw new Error('报告所属店铺不在目录中，配置未保存。');
+        store.classification = configuration;
+        store.updatedAt = new Date(updatedAt).toISOString();
+        directory.updatedAt = updatedAt;
+        writes[PROJECT_DIRECTORY_KEY] = directory;
+      }
       if (currentUpdated) {
         writes.xhsAnalysisSnapshotV1 = xhsSnapshotWithSearchClassification(
-          currentSnapshot, archive
+          currentSnapshot, archive, configuration
         );
       }
       const matchedRunIds = new Set();
@@ -2131,8 +2200,13 @@
         const snapshots = Object.assign({}, run.snapshots && typeof run.snapshots === 'object' &&
           !Array.isArray(run.snapshots) ? run.snapshots : {});
         snapshots.xhsAnalysisSnapshotV1 = xhsSnapshotWithSearchClassification(
-          snapshots.xhsAnalysisSnapshotV1, archive
+          snapshots.xhsAnalysisSnapshotV1, archive, configuration
         );
+        if (snapshots.taobaoContentDiagnosisReportV1 && snapshots.taobaoContentDiagnosisReportV1.xiaohongshu) {
+          snapshots.taobaoContentDiagnosisReportV1 = Object.assign({}, snapshots.taobaoContentDiagnosisReportV1, {
+            xiaohongshu: xhsSnapshotWithSearchClassification(snapshots.taobaoContentDiagnosisReportV1.xiaohongshu, archive, configuration), updatedAt,
+          });
+        }
         writes[STORE_RUN_KEY_PREFIX + runId] = Object.assign({}, run, { snapshots, updatedAt });
         matchedRunIds.add(runId);
       });
@@ -2146,7 +2220,7 @@
         saved: true,
         currentUpdated,
         historyRunIds: Array.from(matchedRunIds),
-        entryCount: archive.entries.length,
+        entryCount: archive ? archive.entries.length : 0,
       };
     }
     if (action === 'patchStoreRunManualInput') {

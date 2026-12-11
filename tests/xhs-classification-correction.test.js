@@ -31,29 +31,10 @@ test('keyword correction persists one topic and one intent as a scoped manual ov
   assert.match(report, /topicTagIds:\s*topicTagId\s*\?\s*\[topicTagId\]\s*:\s*\[\]/);
   assert.match(report, /intentIds:\s*\[intentId\]/);
   assert.match(report, /primaryIntentId:\s*intentId/);
-  assert.match(report, /requestBridge\('setProjectDirectory'/);
+  assert.match(report, /persistXhsClassificationConfiguration\(classification, analysis\)/);
+  assert.match(report, /semantic:\s*\{ enabled: xhsObject\(oldClassification\.semantic\)\.enabled === true \}/);
   assert.match(report, /runXhsSearchClassification\(true\)/);
 });
 
-test('report reconciles existing classification archives against current store configuration', () => {
-  const report = read('web-tool/report.js');
-  const runStart = report.indexOf('async function runXhsSearchClassification(force)');
-  const scheduleStart = report.indexOf('function scheduleXhsSearchClassification()');
-  const nextFunction = report.indexOf('function xhsNoteSnapshotIdentity', scheduleStart);
-  const runSource = report.slice(runStart, scheduleStart);
-  const scheduleSource = report.slice(scheduleStart, nextFunction);
-
-  assert.ok(runStart >= 0 && scheduleStart > runStart && nextFunction > scheduleStart);
-  assert.doesNotMatch(runSource, /if \(!force && xhsArray\(existingArchive\.entries\)\.length\) return/);
-  assert.match(runSource, /classificationArchive:\s*\{\}/);
-  assert.doesNotMatch(scheduleSource, /searchClassification[\s\S]*?entries\)\.length\) return/);
-  assert.match(scheduleSource, /xhsClassificationIdentity\(analysis, pgy\)/);
-});
-
-test('classification changes queued during an active run are replayed after it finishes', () => {
-  const report = read('web-tool/report.js');
-  assert.match(report, /let xhsClassificationRerunRequested\s*=\s*false/);
-  assert.match(report, /let xhsClassificationRerunForce\s*=\s*false/);
-  assert.match(report, /if \(xhsClassificationRunning\) \{[\s\S]*?xhsClassificationRerunRequested = true;[\s\S]*?return;[\s\S]*?\}/);
-  assert.match(report, /finally \{[\s\S]*?const rerunRequested = xhsClassificationRerunRequested;[\s\S]*?window\.setTimeout\(\(\) => \{[\s\S]*?runXhsSearchClassification\(rerunForce\);[\s\S]*?\}, 0\);/);
-});
+// Archive freezing, save failures, manual correction persistence and stale asynchronous
+// responses are exercised as VM behaviors in xhs-report-classification-settings.test.js.

@@ -1113,6 +1113,9 @@
       pagesFetched: numberOrNull(currentContext.pagesFetched) || 0,
       complete: currentContext.complete !== false,
       timedOut: currentContext.timedOut === true,
+      capped: currentContext.capped === true,
+      failed: currentContext.failed === true,
+      scanDiagnostics: currentContext.scanDiagnostics || null,
       fallbackUsed: currentContext.fallbackUsed === true,
       directLookupUsed: currentContext.directLookupUsed === true,
       directLookupMatched: numberOrNull(currentContext.directLookupMatched) || 0,
@@ -1968,8 +1971,8 @@
       guidance = '光合自动匹配失败，本报告仍使用万相台付费数据生成：' + link.syncError;
     } else if (link.identityCheckRequired || link.accountCheckRequired) {
       guidance = '未命中任何视频，账号或ID口径需核验；请检查万相台视频ID与光合作品ID字段。已保留光合页面供检查。';
-    } else if (link.timedOut || link.complete === false) {
-      guidance = '已跳过“其他用户内容”并返回当前匹配结果；扫描达到安全上限，未匹配部分归入“未匹配商品”。';
+    } else if (link.timedOut || link.complete === false || link.failed || link.capped) {
+      guidance = guangheIncompleteScanWarning(link) + ' 未匹配部分归入“未匹配商品”，不代表自然流量为零。';
     } else if (link.fallbackUsed) {
       guidance = '当前账号的作品来源筛选接口不兼容，已回退到全部作品做定向ID匹配，并跳过可识别的“其他用户内容”。';
     }
@@ -4321,6 +4324,22 @@
     }
   }
 
+  function guangheIncompleteScanWarning(sync) {
+    const diagnostics = sync && sync.scanDiagnostics || {};
+    const states = Array.isArray(diagnostics.states) ? diagnostics.states : [];
+    const coverage = sync && sync.fallbackUsed ? states.filter(state => state.asset === 'all') : states;
+    const reasons = [];
+    if (sync && sync.timedOut) reasons.push('达到扫描时限');
+    if (sync && sync.capped) reasons.push('达到分页上限');
+    if (coverage.some(state => state.reason === 'repeated_page')) reasons.push('光合接口重复返回同一页');
+    if (coverage.some(state => state.reason === 'page_request_failed')) reasons.push('部分页面请求重试后仍失败');
+    if (!reasons.length && sync && sync.failed) reasons.push('作品接口请求失败');
+    const pages = Number(sync && sync.pagesFetched) || 0;
+    const scanned = Number(sync && sync.scannedCount) || 0;
+    return '光合作品匹配未完整扫描' + (reasons.length ? '：' + reasons.join('、') : '') +
+      '（已请求 ' + pages + ' 页，读取 ' + scanned + ' 条），本章已标记为部分完成。';
+  }
+
   async function generateContentDiagnosisShortVideoReport(runId) {
     const dateRange = currentShortVideoDateRange();
     try {
@@ -4351,10 +4370,12 @@
       if (!guangheSync || guangheSync.ok === false) {
         guangheWarning = String(guangheSync && guangheSync.message ||
           '光合作品匹配未完成，报告使用万相台付费数据。');
+      } else if (guangheSync.complete === false || guangheSync.timedOut || guangheSync.failed || guangheSync.capped) {
+        guangheWarning = guangheIncompleteScanWarning(guangheSync);
       } else if (targetCount > 0 && matchedCount === 0) {
         guangheWarning = '光合未匹配到万相台视频，请核对光合权限、登录账号与作品 ID。';
       } else if (guanghePartial) {
-        guangheWarning = '光合作品匹配未完整扫描，本章已标记为部分完成。';
+        guangheWarning = guangheIncompleteScanWarning(guangheSync);
       }
       const section = {
         ok: true,
@@ -4364,6 +4385,15 @@
         endTime: data.endTime,
         targetCount,
         matchedCount,
+        guangheScan: {
+          complete: guangheSync && guangheSync.complete === true,
+          timedOut: guangheSync && guangheSync.timedOut === true,
+          failed: guangheSync && guangheSync.failed === true,
+          capped: guangheSync && guangheSync.capped === true,
+          scannedCount: Number(guangheSync && guangheSync.scannedCount) || 0,
+          pagesFetched: Number(guangheSync && guangheSync.pagesFetched) || 0,
+          diagnostics: guangheSync && guangheSync.scanDiagnostics || null,
+        },
         warning: guangheWarning,
         markup: shortVideoDiagnosisMarkup(data),
       };
@@ -4375,6 +4405,7 @@
         endTime: section.endTime,
         targetCount: section.targetCount,
         matchedCount: section.matchedCount,
+        guangheScan: section.guangheScan,
         warning: section.warning,
       };
     } catch (error) {

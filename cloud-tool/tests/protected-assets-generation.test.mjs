@@ -42,7 +42,8 @@ const extensionFilenames = [
   "xhs/contract.js",
   "xhs/quality.js",
   "xhs/identity.js",
-  "xhs/account-login.js",
+    "xhs/account-login.js",
+    "xhs/multi-account.js",
   "xhs/collector-core.js",
   "xhs/local-cache.js",
   "xhs/page-client.js",
@@ -270,7 +271,7 @@ test("generates the exact protected page and download allowlists around one ZIP"
   assert.equal(
     (cloudReportHtml.slice(currentPlatformStart, batchPlatformStart)
       .match(/data-platform-config="pgy"/g) ?? []).length,
-    1,
+    0,
   );
   assert.equal(
     (cloudReportHtml.slice(batchPlatformStart).match(/data-platform-config="pgy"/g) ?? []).length,
@@ -298,10 +299,11 @@ test("generates the exact protected page and download allowlists around one ZIP"
     assert.equal((generated.LEGACY_PAGE_HTML[filename].match(/id="lockVaultBtn"/g) ?? []).length, 0);
   }
 
-  assert.equal(generated.EXTENSION_PACKAGE_VERSION, "2.37.52");
+  const manifest = JSON.parse(await readFile(new URL("../../manifest.json", import.meta.url), "utf8"));
+  assert.equal(generated.EXTENSION_PACKAGE_VERSION, manifest.version);
   assert.deepEqual(Array.from(generated.EXTENSION_PACKAGE_FILENAMES), [
     "taobao-data-assistant.zip",
-    "taobao-data-assistant-2.37.52.zip",
+    `taobao-data-assistant-${manifest.version}.zip`,
   ]);
   const archive = Buffer.from(generated.EXTENSION_PACKAGE_BASE64, "base64");
   assert.ok(archive.length > 100_000);

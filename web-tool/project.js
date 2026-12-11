@@ -9,6 +9,7 @@
   const expandedGroups = new Set();
   const viewerOverrides = { report: '', data: '' };
   const viewerTokens = { report: 0, data: 0 };
+  const viewerTargets = { report: null, data: null };
   const $ = (selector) => document.querySelector(selector);
 
   function isPlainObject(value) {
@@ -696,33 +697,58 @@
     state.innerHTML = '<strong>' + escapeHtml(title) + '</strong><p>' + escapeHtml(copy || '') + '</p>';
   }
 
+  function clearViewer(view) {
+    const frame = view === 'report' ? $('#projectReportFrame') : $('#projectDataFrame');
+    viewerTokens[view] += 1;
+    viewerTargets[view] = null;
+    frame.onload = null;
+    if (frame.getAttribute('src')) frame.removeAttribute('src');
+    frame.hidden = true;
+  }
+
   async function loadViewer(view) {
+    if (!['report', 'data'].includes(view)) return;
     const store = storeById(selectedStoreId);
-    if (!store || !['report', 'data'].includes(view)) return;
-    const token = ++viewerTokens[view];
+    if (!store) {
+      clearViewer(view);
+      return;
+    }
     const run = latestRunForView(store, view);
     const frame = view === 'report' ? $('#projectReportFrame') : $('#projectDataFrame');
     const state = view === 'report' ? $('#projectReportState') : $('#projectDataState');
     const noun = view === 'report' ? '诊断报告' : '数据表格';
     renderHistoryPicker(store, view, run);
     if (!run) {
+      clearViewer(view);
       $('#projectViewMeta').textContent = '暂无' + noun;
       setViewerState(view, '该店铺暂无' + noun, '可从右上角执行第一次一键取数。');
       return;
     }
     $('#projectViewMeta').textContent = noun + ' · ' + formatDate(run.finishedAt);
+    const currentTarget = viewerTargets[view];
+    if (currentTarget && currentTarget.storeId === store.id && currentTarget.runId === run.runId) {
+      state.hidden = currentTarget.loaded;
+      frame.hidden = !currentTarget.loaded;
+      $('#projectExportBtn').disabled = !currentTarget.loaded;
+      return;
+    }
+    const token = ++viewerTokens[view];
+    const target = { storeId: store.id, runId: run.runId, loaded: false };
+    viewerTargets[view] = target;
     setViewerState(view, '正在载入' + noun, run.accountName || run.usernameMasked || '当前账号');
     try {
       frame.onload = () => {
         if (token !== viewerTokens[view]) return;
+        target.loaded = true;
         state.hidden = true;
         frame.hidden = false;
-        $('#projectExportBtn').disabled = false;
+        if (activeView === view) $('#projectExportBtn').disabled = false;
       };
       frame.src = (view === 'report' ? '/report-view.html' : '/data.html') +
-        '?embed=1&archive=' + encodeURIComponent(run.runId) + '&loaded=' + Date.now();
+        '?embed=1&archive=' + encodeURIComponent(run.runId);
     } catch (error) {
       if (token !== viewerTokens[view]) return;
+      clearViewer(view);
       setViewerState(view, noun + '载入失败', error.message);
     }
   }
@@ -786,6 +812,11 @@
     const store = storeById(selectedStoreId);
     $('#projectEmpty').hidden = Boolean(store);
     $('#projectDashboard').hidden = !store;
+    ['report', 'data'].forEach((view) => {
+      const target = viewerTargets[view];
+      if (target && (!store || target.storeId !== store.id ||
+          !runsForView(store, view).some((run) => run.runId === target.runId))) clearViewer(view);
+    });
     if (!store) return;
     const storeRuns = runsForStore(store);
     $('#selectedStoreGroup').textContent = groupName(store.groupId);

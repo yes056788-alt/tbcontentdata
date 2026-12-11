@@ -133,6 +133,8 @@ function createReportHarness(options) {
   windowObject.self = windowObject;
   windowObject.top = windowObject;
   const document = {
+    // Browser DOM cleanup is covered by the isolated export smoke test.
+    createElement() { return { innerHTML: '', content: { querySelectorAll() { return []; } } }; },
     documentElement: { classList: { add() {} } },
     getElementById() { return null; },
     styleSheets: Array.isArray(config.styleSheets) ? config.styleSheets : [],

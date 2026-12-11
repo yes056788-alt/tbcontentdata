@@ -231,7 +231,7 @@ test('page-client times out a page request whose sender never settles', async ()
 
   await assert.rejects(
     client.request(pageRequest()),
-    /timeout|超时/i,
+    (error) => error.code === 'XHS_PAGE_REQUEST_TIMEOUT' && error.retryable === true,
   );
 });
 

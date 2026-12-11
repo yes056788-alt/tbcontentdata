@@ -145,6 +145,7 @@ function sanitizeStoreClassification(value: unknown): Record<string, unknown> | 
     ownBrandTerms: cleanStringList(value.ownBrandTerms, MAX_CLASSIFICATION_TERMS, 64),
     ownProductTerms: cleanStringList(value.ownProductTerms, MAX_CLASSIFICATION_TERMS, 64),
     competitorTerms: cleanStringList(value.competitorTerms, MAX_CLASSIFICATION_TERMS, 64),
+    semantic: { enabled: isRecord(value.semantic) && value.semantic.enabled === true },
     manualOverrides,
     revision: nonNegativeInteger(value.revision, MAX_REVISION),
     updatedAt: nonNegativeInteger(value.updatedAt),

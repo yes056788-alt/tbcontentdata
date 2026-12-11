@@ -2,14 +2,14 @@ import { webcrypto } from 'node:crypto';
 import { chmod, lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
-export { DEFAULT_OPENAI_MODEL, DEFAULT_QWEN_MODEL } from './qwen-search-classifier.mjs';
+export { DEFAULT_QWEN_MODEL } from './qwen-search-classifier.mjs';
 
-const COOKIE_NAME = 'tb_openai_api_key';
+const COOKIE_NAME = 'tb_qwen_api_key';
 const COOKIE_PATH = '/api';
 const COOKIE_LIFETIME_SECONDS = 30 * 24 * 60 * 60;
 const MAX_BODY_BYTES = 8_192;
 const MAX_API_KEY_LENGTH = 512;
-const AAD = new TextEncoder().encode('tb-openai-api-key-cookie:v1:local');
+const AAD = new TextEncoder().encode('tb-qwen-api-key-cookie:v1:local');
 const LOCAL_ORIGINS = new Set([
   'http://127.0.0.1:3400',
   'http://localhost:3400',
@@ -42,8 +42,8 @@ function errorResponse(error) {
   }
   return json({
     error: {
-      code: 'OPENAI_SETTINGS_UNAVAILABLE',
-      message: 'OpenAI API Key 设置暂时不可用，请稍后重试。',
+      code: 'QWEN_SETTINGS_UNAVAILABLE',
+      message: '千问 API Key 设置暂时不可用，请稍后重试。',
     },
   }, 500);
 }
@@ -60,13 +60,13 @@ function base64UrlDecode(value) {
 function validatedApiKey(value) {
   if (typeof value !== 'string' || value.length < 8 || value.length > MAX_API_KEY_LENGTH ||
       !/^[\x21-\x7E]+$/u.test(value)) {
-    throw new SettingsError(400, 'INVALID_API_KEY', '请输入 8 到 512 个可见字符的 OpenAI API Key，不能包含空格。');
+    throw new SettingsError(400, 'INVALID_API_KEY', '请输入 8 到 512 个可见字符的 千问 API Key，不能包含空格。');
   }
   return value;
 }
 
 function environmentApiKey(env) {
-  const value = typeof env.OPENAI_API_KEY === 'string' ? env.OPENAI_API_KEY : '';
+  const value = typeof env.DASHSCOPE_API_KEY === 'string' ? env.DASHSCOPE_API_KEY : '';
   try {
     return value ? validatedApiKey(value) : '';
   } catch {
@@ -129,13 +129,13 @@ async function readBody(request, allowEmpty = false) {
 function encryptionBytes(value) {
   if (value == null) return webcrypto.getRandomValues(new Uint8Array(32));
   const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value);
-  if (bytes.byteLength !== 32) throw new Error('OpenAI cookie encryption key must contain 32 bytes');
+  if (bytes.byteLength !== 32) throw new Error('千问 cookie encryption key must contain 32 bytes');
   return bytes;
 }
 
 export async function loadOrCreateLocalEncryptionKey(filePath) {
   if (typeof filePath !== 'string' || !filePath) {
-    throw new Error('OpenAI cookie encryption key path is required');
+    throw new Error('千问 cookie encryption key path is required');
   }
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   try {
@@ -152,14 +152,14 @@ export async function loadOrCreateLocalEncryptionKey(filePath) {
   }
   const info = await lstat(filePath);
   if (!info.isFile() || info.isSymbolicLink() || info.size !== 32) {
-    throw new Error('Local OpenAI cookie encryption key file is invalid');
+    throw new Error('Local 千问 cookie encryption key file is invalid');
   }
   if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) {
     await chmod(filePath, 0o600);
   }
   const bytes = new Uint8Array(await readFile(filePath));
   if (bytes.byteLength !== 32) {
-    throw new Error('Local OpenAI cookie encryption key file is invalid');
+    throw new Error('Local 千问 cookie encryption key file is invalid');
   }
   return bytes;
 }

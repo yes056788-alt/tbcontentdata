@@ -93,11 +93,15 @@ function createHarness(options = {}) {
   const taobaoLogins = [];
   const xhsLogins = [];
   const reportCalls = [];
+  const collectionCalls = [];
+  const mergedCollections = [];
   const currentSessionPreflights = [];
   const freshAuthorizationCalls = [];
   const verificationWaits = [];
   const activatedTabs = [];
   const createdTabs = [];
+  const tabUrls = new Map();
+  let selectedTaskPlatforms = [];
   const removedTabs = [];
   const taobaoGate = deferred();
   const xhsGate = deferred();
@@ -172,6 +176,19 @@ function createHarness(options = {}) {
     BUSINESS_DEFENSE_XINGHE_URL: 'https://adstar.alimama.com/portal/v2/pages/myAdstar/order/list.htm',
     XHS_PLATFORM_ENTRY_URLS: accountLogin.XHS_PLATFORM_ENTRY_URLS,
     XhsAccountLogin: loginApi,
+    XhsMultiAccount: { mergeCollections(input) {
+      mergedCollections.push(copy(input));
+      return { platforms: Object.fromEntries(input.selectedPlatforms.map(platform => [platform,
+        platform === 'adstar' ? input.adstar : input.accounts[0]?.platforms[platform],
+      ])) };
+    } },
+    xhsRuntime: { async run(request) {
+      collectionCalls.push(copy(request));
+      events.push('collect:' + request.platforms.join(','));
+      const gate = options.collectionGates && options.collectionGates[request.platforms[0]];
+      if (gate) await gate.promise;
+      return { platforms: Object.fromEntries(request.platforms.map(platform => [platform, { platform, status: 'complete' }])) };
+    } },
     XhsMetrics: {
       analysisDetailKeys() { return []; },
     },
@@ -228,7 +245,9 @@ function createHarness(options = {}) {
       tabs: {
         async create(details) {
           const url = String(details && details.url || '');
-          const platform = /adstar\.alimama\.com/i.test(url)
+          const reservedPlatform = selectedTaskPlatforms
+            .filter(platform => ['adstar', 'pgy', 'juguang'].includes(platform))[createdTabs.length];
+          const platform = url === 'about:blank' ? reservedPlatform : /adstar\.alimama\.com/i.test(url)
             ? 'adstar'
             : (/pgy\.xiaohongshu\.com/i.test(url) ? 'pgy' : 'juguang');
           const configured = options.freshTaskTabIds ||
@@ -239,10 +258,12 @@ function createHarness(options = {}) {
             throw new Error(platform + ' fixture tab creation failed');
           }
           createdTabs.push({ platform, tabId, details: copy(details) });
+          tabUrls.set(tabId, url);
           return { id: tabId, status: 'loading', url };
         },
         async update(tabId, update) {
-          activatedTabs.push({ tabId, update: copy(update) });
+          if (update.active === true) activatedTabs.push({ tabId, update: copy(update) });
+          if (update.url) tabUrls.set(tabId, update.url);
           return { id: tabId, ...copy(update) };
         },
         async remove(tabIds) {
@@ -293,7 +314,9 @@ function createHarness(options = {}) {
     },
     normalizeProjectPlatformTaskIds(value) {
       const allowed = ['sycm', 'guanghe', 'wxt', 'dmp', 'adstar', 'pgy', 'juguang'];
-      return Array.from(new Set(Array.isArray(value) ? value : [])).filter((item) => allowed.includes(item));
+      selectedTaskPlatforms = Array.from(new Set(Array.isArray(value) ? value : []))
+        .filter((item) => allowed.includes(item));
+      return selectedTaskPlatforms;
     },
     normalizeXhsDateRange(value, required) {
       return required ? copy(value) : null;
@@ -355,18 +378,21 @@ function createHarness(options = {}) {
       return {
         state: 'loggedIn',
         platforms: {
-          pgy: { state: 'ready', tabId: 21 },
-          juguang: { state: 'ready', tabId: 22 },
+          pgy: { state: 'ready', tabId: 21, credentialSubmitted: true },
+          juguang: { state: 'ready', tabId: 22, credentialSubmitted: true },
         },
       };
     },
     ensureContentDiagnosisReportTask(reportOptions) {
       reportCalls.push(reportOptions);
       events.push('report:start');
-      if (collectionVerificationPlatforms.length && !collectionVerificationStarted) {
-        collectionVerificationStarted = true;
-        return {
-          promise: (async () => {
+      return {
+        promise: (async () => {
+          if (typeof reportOptions.collectAccounts === 'function') {
+            await reportOptions.collectAccounts({ ...reportOptions, runId: 'fixture-report' });
+          }
+          if (collectionVerificationPlatforms.length && !collectionVerificationStarted) {
+            collectionVerificationStarted = true;
             for (const platform of collectionVerificationPlatforms) {
               const error = new Error(projectVerificationPlatformNameForTest(platform) + '采集需要人工验证。');
               error.code = 'VERIFICATION_REQUIRED';
@@ -377,11 +403,10 @@ function createHarness(options = {}) {
               await reportOptions.onVerificationRequired(error);
               events.push('report:verification-resolved:' + platform);
             }
-            return reportGate.promise;
-          })(),
-        };
-      }
-      return { promise: reportGate.promise };
+          }
+          return reportGate.promise;
+        })(),
+      };
     },
     async prepareCurrentSessionProjectPlatforms(platforms, preflightOptions) {
       currentSessionPreflights.push({
@@ -466,12 +491,29 @@ function createHarness(options = {}) {
   );
   context.prepareCurrentSessionProjectPlatforms = currentSessionPreflightStub;
   context.waitForProjectVerification = waitForProjectVerificationStub;
+  context.resetXhsLoginContext = async (tabIds) => {
+    events.push('session:xhs:reset');
+    for (const tabId of tabIds) tabUrls.set(tabId, 'about:blank');
+  };
+  context.explicitLogoutXhsPlatform = async (platform, tabId) => {
+    events.push('logout:' + platform);
+    // The real logout helper navigates reserved blank tabs itself, at the
+    // logout boundary. Model only that browser boundary, not the coordinator.
+    if (tabUrls.get(tabId) === 'about:blank') {
+      await context.chrome.tabs.update(tabId, { url: accountLogin.XHS_PLATFORM_ENTRY_URLS[platform] });
+    }
+    const gate = options.logoutGates && options.logoutGates[platform];
+    if (gate) await gate.promise;
+  };
 
   return {
     activatedTabs,
     context,
     createdTabs,
+    tabUrls,
     credentialPlans,
+    collectionCalls,
+    mergedCollections,
     currentSessionPreflights,
     events,
     freshAuthorizationCalls,
@@ -522,45 +564,131 @@ function projectPayload(credentialMode) {
   };
 }
 
-test('vault mode resolves the selected store before local mutation and prepares platform logins in parallel', async () => {
+for (const waitingPhase of ['login', 'collection']) {
+  test('vault XHS business pages stay unopened while Xinghe ' + waitingPhase + ' waits', async () => {
+    const starCollectionGate = deferred();
+    const harness = createHarness({ collectionGates: { adstar: starCollectionGate } });
+    const running = harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
+      taskId: 'project-task-unopened-xhs-' + waitingPhase,
+    }));
+    try {
+      await waitFor(() => harness.taobaoLogins.length === 1, '星河登录未启动。');
+      if (waitingPhase === 'collection') {
+        harness.taobaoGate.resolve();
+        await waitFor(() => harness.collectionCalls.some(call => call.platforms.includes('adstar')),
+          '星河采集未启动。');
+      }
+      assert.equal(harness.xhsLogins.length, 0);
+      assert.deepEqual(harness.createdTabs.filter(tab => tab.platform !== 'adstar')
+        .map(tab => ({ platform: tab.platform, url: harness.tabUrls.get(tab.tabId) })), [
+        { platform: 'pgy', url: 'about:blank' },
+        { platform: 'juguang', url: 'about:blank' },
+      ], '等待星河时只能保留空白任务页，不能提前展示蒲公英／聚光旧账号业务页。');
+    } finally {
+      harness.taobaoGate.resolve();
+      starCollectionGate.resolve();
+      harness.xhsGate.resolve();
+      harness.reportGate.resolve({ ok: true, results: [] });
+      await running;
+    }
+  });
+}
+
+test('vault opens only the current XHS platform at its logout boundary and preserves serial fresh login before collection', async () => {
+  const pgyLogoutGate = deferred();
+  const juguangLogoutGate = deferred();
+  const pgyCollectionGate = deferred();
+  const harness = createHarness({
+    logoutGates: { pgy: pgyLogoutGate, juguang: juguangLogoutGate },
+    collectionGates: { pgy: pgyCollectionGate },
+  });
+  harness.taobaoGate.resolve();
+  const running = harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
+    taskId: 'project-task-just-in-time-xhs-business-pages',
+  }));
+  try {
+    await waitFor(() => harness.events.includes('logout:pgy'), '蒲公英退出未启动。');
+    assert.equal(harness.tabUrls.get(21), accountLogin.XHS_PLATFORM_ENTRY_URLS.pgy);
+    assert.equal(harness.tabUrls.get(22), 'about:blank',
+      '蒲公英退出进行中，聚光不能已经打开旧账号业务页。');
+    assert.equal(harness.xhsLogins.length, 0, '退出确认前不得提交登录。');
+    assert.deepEqual(harness.collectionCalls.map(call => call.platforms), [['adstar']]);
+
+    pgyLogoutGate.resolve();
+    await waitFor(() => harness.xhsLogins.length === 1, '蒲公英重新登录未启动。');
+    assert.equal(harness.tabUrls.get(22), 'about:blank');
+    harness.xhsGate.resolve();
+    await waitFor(() => harness.events.includes('collect:pgy'), '蒲公英取数未启动。');
+    assert.equal(harness.events.includes('logout:juguang'), false,
+      '蒲公英采集完成之前不得退出另一平台并破坏共享会话。');
+    assert.equal(harness.tabUrls.get(22), 'about:blank');
+
+    pgyCollectionGate.resolve();
+    await waitFor(() => harness.events.includes('logout:juguang'), '聚光退出未启动。');
+    assert.equal(harness.tabUrls.get(22), accountLogin.XHS_PLATFORM_ENTRY_URLS.juguang);
+    assert.equal(harness.xhsLogins.length, 1, '聚光退出确认前不得登录聚光。');
+    juguangLogoutGate.resolve();
+    harness.reportGate.resolve({ ok: true, results: [] });
+    await running;
+    assert.deepEqual(harness.events.filter(event => /^(logout:|session:xhs:reset$|login:xhs:|collect:)/.test(event)), [
+      'collect:adstar',
+      'logout:pgy', 'session:xhs:reset', 'login:xhs:start', 'login:xhs:complete', 'collect:pgy',
+      'logout:juguang', 'session:xhs:reset', 'login:xhs:start', 'login:xhs:complete', 'collect:juguang',
+    ]);
+  } finally {
+    pgyLogoutGate.resolve();
+    juguangLogoutGate.resolve();
+    pgyCollectionGate.resolve();
+    harness.xhsGate.resolve();
+    harness.reportGate.resolve({ ok: true, results: [] });
+    await running;
+  }
+});
+
+test('vault mode resolves the store before mutation and logs out and authenticates each XHS platform before collecting it', async () => {
   const harness = createHarness();
   const running = harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
     taskId: 'project-task-vault-contract',
   }));
 
   await waitFor(
-    () => harness.taobaoLogins.length === 1 && harness.xhsLogins.length === 1,
-    '星河与小红书登录准备未并行启动。',
+    () => harness.taobaoLogins.length === 1,
+    '星河登录准备未启动。',
   );
   assert.equal(harness.reportCalls.length, 0);
   assert.equal(harness.taobaoLogins[0].account.id, 'taobao-1');
   assert.equal(typeof harness.taobaoLogins[0].options.assertCredentialAuthorization, 'function');
+  assert.equal(harness.xhsLogins.length, 0, '小红书登录须推迟到逐平台采集阶段。');
+  harness.taobaoGate.resolve();
+  await waitFor(() => harness.xhsLogins.length === 1, '蒲公英登录未启动。');
   assert.equal(harness.xhsLogins[0].account.id, 'xhs-1');
   assert.equal(typeof harness.xhsLogins[0].options.assertCredentialAuthorization, 'function');
-  assert.deepEqual(Array.from(harness.xhsLogins[0].options.platforms), ['pgy', 'juguang']);
+  assert.deepEqual(Array.from(harness.xhsLogins[0].options.platforms), ['pgy']);
   assert.equal(harness.taobaoLogins[0].options.taskOwnedTabId, 11);
   assert.equal(harness.taobaoLogins[0].options.allowExistingSession, true);
   assert.deepEqual(copy(harness.xhsLogins[0].options.taskOwnedTabIds), {
     pgy: 21,
-    juguang: 22,
   });
-  assert.equal(harness.xhsLogins[0].options.allowExistingSession, true);
+  assert.equal(harness.xhsLogins[0].options.allowExistingSession, false);
+  assert.ok(harness.events.indexOf('session:xhs:reset') >= 0);
+  assert.ok(harness.events.indexOf('session:xhs:reset') < harness.events.indexOf('login:xhs:start'));
 
   harness.taobaoGate.resolve();
   await waitFor(
     () => harness.events.includes('login:taobao:complete'),
     '星河登录准备未完成。',
   );
-  assert.equal(harness.reportCalls.length, 0, '仍需等待小红书登录准备完成。');
+  assert.deepEqual(harness.collectionCalls.map(call => call.platforms), [['adstar']],
+    '小红书凭据未提交时只允许已完成登录的星河取数。');
   harness.xhsGate.resolve();
   await waitFor(() => harness.reportCalls.length === 1, '登录完成后报告任务未启动。');
   harness.reportGate.resolve({ ok: true, results: [] });
   const result = await running;
 
   assert.equal(result.ok, true);
-  assert.equal(harness.sessionReads.length, 3,
+  assert.equal(harness.sessionReads.length, 4,
     '预检与每个平台登录边界都必须复核 epoch/scope');
-  assert.equal(harness.freshAuthorizationCalls.length, 2,
+  assert.equal(harness.freshAuthorizationCalls.length, 5,
     '每个平台真正消费明文凭据前都必须实时复核服务端授权');
   assert.equal(harness.credentialPlans[0].store.id, 'store-1');
   assert.equal(harness.credentialPlans[0].routes.pgy.accountId, 'xhs-1');
@@ -568,9 +696,11 @@ test('vault mode resolves the selected store before local mutation and prepares 
     harness.credentialPlans[0].routes.pgy.accountId,
     harness.credentialPlans[0].routes.juguang.accountId,
   );
-  assert.equal(harness.xhsLogins.length, 1);
-  assert.ok(harness.events.indexOf('login:xhs:start') < harness.events.indexOf('login:taobao:complete'));
-  assert.ok(harness.events.indexOf('login:xhs:complete') < harness.events.indexOf('report:start'));
+  assert.equal(harness.xhsLogins.length, 2);
+  assert.deepEqual(harness.xhsLogins.map(login => Array.from(login.options.platforms)), [['pgy'], ['juguang']]);
+  assert.deepEqual(harness.events.filter(event => /^(logout:|collect:)/.test(event)), [
+    'collect:adstar', 'logout:pgy', 'collect:pgy', 'logout:juguang', 'collect:juguang',
+  ]);
   assert.deepEqual(copy(harness.reportCalls[0].taskOwnedTabIds), {
     adstar: 11,
     pgy: 21,
@@ -615,7 +745,7 @@ test('single-store vault task waits for Xinghe verification and resumes the same
   );
 
   await waitFor(
-    () => harness.taobaoLogins.length === 1 && harness.xhsLogins.length === 1,
+    () => harness.taobaoLogins.length === 1,
     '星河与小红书登录准备未启动。',
   );
   harness.taobaoGate.resolve();
@@ -656,6 +786,7 @@ test('single-store vault task resumes the same direct Xiaohongshu product login 
   const running = harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
     taskId: 'project-task-wait-pgy-verification',
   }));
+  harness.taobaoGate.resolve();
 
   await waitFor(
     () => harness.taobaoLogins.length === 1 && harness.xhsLogins.length === 1,
@@ -665,15 +796,16 @@ test('single-store vault task resumes the same direct Xiaohongshu product login 
   await waitFor(() => harness.verificationWaits.length === 1, '蒲公英验证未进入等待状态。');
   await waitFor(() => {
     const status = harness.localState[PROJECT_TASK_STATUS_KEY];
-    return Boolean(status && status.paused === true && status.verificationPlatforms.includes('pgy'));
+    return Boolean(status && status.paused === true && status.activeSourceAccountId === 'xhs-1');
   }, '单店任务未标记正在等待蒲公英验证。');
   assert.equal(harness.verificationWaits[0].options.platform, 'pgy');
   assert.equal(harness.verificationWaits[0].error.tabId, 21);
 
   harness.verificationGate.resolve({ kind: 'productReady' });
-  await waitFor(() => harness.xhsLogins.length === 2, '蒲公英验证完成后登录未恢复。');
+  await waitFor(() => harness.xhsLogins.length >= 2, '蒲公英验证完成后登录未恢复。');
   assert.equal(harness.xhsLogins[1].options.resume, true,
     '小红书验证后必须复用当前平台会话，不得再走强制退出登录。');
+  assert.equal(harness.events.filter(event => event === 'logout:pgy').length, 1);
 
   harness.taobaoGate.resolve();
   await waitFor(() => harness.reportCalls.length === 1, '全部登录恢复后取数报告未启动。');
@@ -683,7 +815,7 @@ test('single-store vault task resumes the same direct Xiaohongshu product login 
   assert.notEqual(harness.localState[PROJECT_TASK_STATUS_KEY].paused, true);
 });
 
-test('finishing the later of two simultaneous verifications reactivates the remaining challenge tab', async () => {
+test('parallel preparation helper reactivates the remaining challenge tab after the later verification completes', async () => {
   const adstarVerificationGate = deferred();
   const pgyVerificationGate = deferred();
   const harness = createHarness({
@@ -695,9 +827,21 @@ test('finishing the later of two simultaneous verifications reactivates the rema
       pgy: pgyVerificationGate,
     },
   });
-  const running = harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
-    taskId: 'project-task-two-verifications',
-  }));
+  const plan = accountLogin.resolveCredentialPlan(vaultFixture(), {
+    storeId: 'store-1', platforms: ['adstar', 'pgy', 'juguang'],
+  });
+  Object.assign(plan, { vaultScopeId: VAULT_SCOPE_ID, vaultLockEpoch: 7 });
+  const recordWaiting = async details => {
+    await harness.context.saveProjectTaskStatus({
+      running: true, verificationPlatforms: Array.from(details.waitingPlatforms),
+    });
+  };
+  const running = harness.context.prepareProjectPlatformSessions(plan, {
+    taskOwnedTabIds: { adstar: 11, pgy: 21, juguang: 22 },
+    assertFreshVaultAuthorization: harness.assertFreshVaultAuthorization,
+    onVerificationWaiting: recordWaiting,
+    onVerificationResolved: recordWaiting,
+  });
 
   try {
     await waitFor(
@@ -751,7 +895,7 @@ test('cancelling a single-store task while verification is pending aborts the wa
   }));
 
   await waitFor(
-    () => harness.taobaoLogins.length === 1 && harness.xhsLogins.length === 1,
+    () => harness.taobaoLogins.length === 1,
     '星河与小红书登录准备未启动。',
   );
   harness.taobaoGate.resolve();
@@ -800,15 +944,15 @@ test('a preflight credential plan still revalidates the lock generation at each 
   const result = await running;
 
   assert.equal(result.ok, true);
-  assert.equal(harness.sessionReads.length, 2);
+  assert.equal(harness.sessionReads.length, 3);
   assert.equal(harness.taobaoLogins[0].account.id, 'taobao-1');
   assert.equal(harness.xhsLogins[0].account.id, 'xhs-1');
 });
 
-test('server revocation at either parallel login boundary aborts every plaintext credential use', async () => {
+test('server revocation at the initial login boundary prevents every plaintext credential use', async () => {
   const harness = createHarness({
     authorize(callNumber) {
-      if (callNumber >= 2) throw new Error('团队成员已停用。');
+      if (callNumber >= 1) throw new Error('团队成员已停用。');
       return { checkedAt: Date.now() };
     },
   });
@@ -817,15 +961,36 @@ test('server revocation at either parallel login boundary aborts every plaintext
   }));
   await assert.rejects(running, /停用/);
 
-  assert.equal(harness.freshAuthorizationCalls.length, 2);
+  assert.equal(harness.freshAuthorizationCalls.length, 1);
   assert.equal(harness.taobaoLogins.length, 0,
-    '任一并行授权边界撤权后不得把淘宝明文凭据交给登录器');
+    '初始授权边界撤权后不得把淘宝明文凭据交给登录器');
   assert.equal(harness.xhsLogins.length, 0,
-    '任一并行授权边界撤权后不得把小红书明文凭据交给登录器');
+    '初始授权边界撤权后不得把小红书明文凭据交给登录器');
   assert.equal(harness.reportCalls.length, 0);
 });
 
-test('an ordinary Xiaohongshu login failure does not cancel the Taobao branch or reporting', async () => {
+test('server revocation after Taobao collection prevents subsequent XHS logout and plaintext use', async () => {
+  const harness = createHarness({
+    authorize(callNumber) {
+      if (callNumber >= 2) throw new Error('团队成员已停用。');
+      return { checkedAt: Date.now() };
+    },
+  });
+  harness.taobaoGate.resolve();
+  harness.xhsGate.resolve();
+  harness.reportGate.resolve({ ok: true, partial: true, results: [] });
+  await harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
+    taskId: 'project-task-live-revocation-before-xhs',
+  }));
+  assert.equal(harness.taobaoLogins.length, 1);
+  assert.equal(harness.xhsLogins.length, 0);
+  assert.equal(harness.events.some(event => event.startsWith('logout:')), false);
+  assert.deepEqual(harness.collectionCalls.map(call => call.platforms), [['adstar']]);
+  assert.equal(harness.mergedCollections[0].accounts[0].platforms.pgy.status, 'failed');
+  assert.equal(harness.mergedCollections[0].accounts[0].platforms.juguang.status, 'failed');
+});
+
+test('an ordinary Xiaohongshu login failure preserves Taobao results and permits the next XHS platform', async () => {
   const harness = createHarness({
     enableCancellationSemantics: true,
     xhsLoginFailureOnce: true,
@@ -833,6 +998,7 @@ test('an ordinary Xiaohongshu login failure does not cancel the Taobao branch or
   const running = harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
     taskId: 'project-task-parallel-causal-error',
   }));
+  harness.taobaoGate.resolve();
 
   await waitFor(
     () => harness.taobaoLogins.length === 1 && harness.xhsLogins.length === 1,
@@ -855,7 +1021,9 @@ test('an ordinary Xiaohongshu login failure does not cancel the Taobao branch or
   harness.reportGate.resolve({ ok: true, partial: true, results: [] });
   const result = await running;
   assert.equal(result.ok, true);
-  assert.equal(harness.xhsLogins.length, 1, '普通登录失败不应重试整个项目任务。');
+  assert.equal(harness.xhsLogins.length, 2, '蒲公英失败后仍应独立登录聚光，但不重试整个项目任务。');
+  assert.deepEqual(harness.collectionCalls.map(call => call.platforms), [['adstar'], ['juguang']]);
+  assert.equal(harness.mergedCollections[0].accounts[0].platforms.pgy.status, 'failed');
 });
 
 test('vault mode rejects a different workspace scope before any local mutation', async () => {
@@ -911,11 +1079,23 @@ test('locking while credential preflight is pending prevents every vault login a
   assert.equal(harness.localRemovals.length, 0);
 });
 
-test('currentSession mode skips vault reads and login preparation', async () => {
+test('currentSession with XHS rejects before vault reads or any task mutation', async () => {
+  const harness = createHarness();
+  await assert.rejects(harness.context.runProjectTaskUnderTest(projectPayload('currentSession'), {
+    taskId: 'project-task-reject-xhs-session',
+  }), /账号库|退出/);
+  assert.equal(harness.sessionReads.length, 0);
+  assert.equal(harness.localWrites.length, 0);
+  assert.equal(harness.localRemovals.length, 0);
+  assert.equal(harness.createdTabs.length, 0);
+  assert.equal(harness.reportCalls.length, 0);
+});
+
+test('Taobao-only currentSession skips vault reads and login preparation', async () => {
   const harness = createHarness({
     currentSessionTaskOwnedTabIds: { adstar: 31, pgy: 32, juguang: 33 },
   });
-  const running = harness.context.runProjectTaskUnderTest(projectPayload('currentSession'), {
+  const running = harness.context.runProjectTaskUnderTest({ ...projectPayload('currentSession'), platforms: ['adstar'] }, {
     taskId: 'project-task-current-session-contract',
   });
   await waitFor(() => harness.reportCalls.length === 1, '当前会话报告任务未启动。');
@@ -928,24 +1108,24 @@ test('currentSession mode skips vault reads and login preparation', async () => 
   assert.equal(harness.taobaoLogins.length, 0);
   assert.equal(harness.xhsLogins.length, 0);
   assert.equal(harness.reportCalls.length, 1);
-  assert.deepEqual(Array.from(harness.reportCalls[0].platforms), ['adstar', 'pgy', 'juguang']);
+  assert.deepEqual(Array.from(harness.reportCalls[0].platforms), ['adstar']);
   assert.deepEqual(copy(harness.reportCalls[0].taskOwnedTabIds), {
     adstar: 31,
-    pgy: 32,
-    juguang: 33,
   });
 });
 
-test('currentSession collection verification waits sequentially and then completes the same report task', async () => {
+test('vault collection verification waits sequentially and then completes the same report task', async () => {
   const adstarGate = deferred();
   const pgyGate = deferred();
   const harness = createHarness({
     collectionVerificationPlatforms: ['adstar', 'pgy'],
     verificationGates: { adstar: adstarGate, pgy: pgyGate },
   });
-  const running = harness.context.runProjectTaskUnderTest(projectPayload('currentSession'), {
+  const running = harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
     taskId: 'project-task-current-session-collection-verification',
-  });
+  }));
+  harness.taobaoGate.resolve();
+  harness.xhsGate.resolve();
 
   await waitFor(() => harness.verificationWaits.length === 1, '星河采集验证未进入等待。');
   let status = harness.localState[PROJECT_TASK_STATUS_KEY];
@@ -968,22 +1148,24 @@ test('currentSession collection verification waits sequentially and then complet
   const result = await running;
   assert.equal(result.ok, true);
   assert.equal(harness.reportCalls.length, 1);
-  assert.equal(harness.taobaoLogins.length, 0);
-  assert.equal(harness.xhsLogins.length, 0);
+  assert.equal(harness.taobaoLogins.length, 1);
+  assert.equal(harness.xhsLogins.length, 2);
   assert.equal(harness.localState[PROJECT_TASK_STATUS_KEY].status, 'success');
   assert.equal(harness.localState[PROJECT_TASK_STATUS_KEY].waitingForVerification, false);
 });
 
-test('cancelling currentSession while collection verification waits never resumes or archives', async () => {
+test('cancelling vault collection verification never resumes or archives', async () => {
   const controller = new AbortController();
   const harness = createHarness({
     collectionVerificationPlatforms: ['juguang'],
     enableCancellationSemantics: true,
   });
-  const running = harness.context.runProjectTaskUnderTest(projectPayload('currentSession'), {
+  const running = harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
     taskId: 'project-task-cancel-current-session-collection-verification',
     signal: controller.signal,
-  });
+  }));
+  harness.taobaoGate.resolve();
+  harness.xhsGate.resolve();
 
   await waitFor(() => harness.verificationWaits.length === 1, '聚光采集验证未进入等待。');
   const reason = new Error('用户取消采集阶段验证等待。');
@@ -1009,9 +1191,9 @@ test('a later fresh-tab creation failure closes only tabs already created by thi
   });
 
   await assert.rejects(
-    harness.context.runProjectTaskUnderTest(projectPayload('currentSession'), {
+    harness.context.runProjectTaskUnderTest(projectPayload('vault'), vaultExecution(harness, {
       taskId: 'project-task-tab-create-failure',
-    }),
+    })),
     /pgy fixture tab creation failed/,
   );
 

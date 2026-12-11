@@ -333,6 +333,8 @@ test('蒲公英离线分类按钮与表头下拉双向同步并重渲染关键�
         asOf: '2030-02-01',
         coverage: 'complete',
         searchKeywordProfile: { id: 'cross-industry-generic-v1' },
+        searchClassification: { status: 'complete', entries: [{ normalizedKeyword: 'fixture', effective: { schemaVersion: 2 } }] },
+        scopeKey: 'store:fictional',
         searchFilters: { commercialCategory: '自有产品词', relevance: '', intent: '' },
       },
       spotlight: {},
@@ -394,6 +396,9 @@ test('蒲公英离线分类按钮与表头下拉双向同步并重渲染关键�
   const aggregateCalls = [];
   const model = {
     aggregatePgyFacts(input) {
+      assert.equal(input.searchClassification.scopeKey, 'store:fictional');
+      assert.equal(input.searchClassification.classificationArchive.status, 'complete');
+      assert.equal(input.searchClassification.classificationArchive.entries[0].normalizedKeyword, 'fixture');
       aggregateCalls.push(input);
       return {
         facts: input.facts,

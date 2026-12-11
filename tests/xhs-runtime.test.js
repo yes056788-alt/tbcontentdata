@@ -949,6 +949,26 @@ test('runtime gives juguang a real tabs.update switch, waits for its bridge, and
   assert.equal(waitCalls, 1);
 });
 
+test('a slow MCC identity response exceeding the former 1.5 second limit completes without replay', async () => {
+  const { createPageClient } = require('../xhs/page-client');
+  const target = {vSellerId:'fixture-slow-child',advertiserId:123456,accountType:602};
+  let calls = 0;
+  const pageClient = createPageClient({sendMessage: async (_tabId, message) => {
+    calls++;
+    await new Promise(resolve=>setTimeout(resolve, 1650));
+    return {channel:message.channel,type:'XHS_PAGE_RESPONSE',requestId:message.requestId,
+      platform:'juguang',ok:true,data:target};
+  }});
+  const fixture = createRuntimeOptions({pageClient,collectByPlatform:async (platform,input,deps)=>{
+    const actual = await deps.switchAccount({tabId:input.tabId,target});
+    assert.equal(actual.advertiserId,target.advertiserId);
+    return completeResult(platform);
+  }});
+  const result = await loadRuntime().createXhsRuntime(fixture.options).run(runInput({platforms:['juguang']}));
+  assert.equal(result.platforms.juguang.status,'complete');
+  assert.equal(calls,1);
+});
+
 test('runtime retries a stale Juguang identity after child-account navigation until the target appears', async () => {
   const runtimeModule = loadRuntime();
   const previous = {
@@ -1184,8 +1204,8 @@ test('runtime waits for a new committed Juguang document even when tab metadata 
   assert.equal(result.platforms.juguang.status, 'complete');
   assert.ok(identityCalls.length >= 2);
   assert.ok(identityCalls.every((call) => (
-    Number(call.timeoutMs) > 0 && Number(call.timeoutMs) <= 1500
-  )), 'post-navigation identity probes must be short and bounded');
+    Number(call.timeoutMs) > 0 && Number(call.timeoutMs) <= 5000
+  )), 'post-navigation identity probes must be bounded while allowing session convergence');
   assert.equal(committedListeners.size, 0, 'navigation listeners must always be cleaned up');
   const documentInjections = chrome.fixture.scriptExecutions.filter((entry) => (
     entry.target && Array.isArray(entry.target.documentIds)

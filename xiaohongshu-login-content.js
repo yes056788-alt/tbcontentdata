@@ -394,6 +394,61 @@
     return { ok: true };
   }
 
+  async function logoutAccount(environment, payload) {
+    const env = environment || {};
+    const document = env.document || (root && root.document);
+    const location = env.location || (root && root.location) || {};
+    if (!isAllowedDocumentUrl(location)) return untrustedOriginResult();
+    if (await operationCancelled(payload, 0)) return cancelledOperationResult();
+    const state = detectPageState({ document, location });
+    if (state.kind === 'login') return { ok: true, alreadyLoggedOut: true };
+    const findLogout = () => visibleElements(document,
+      'button,a,[role="button"],[role="menuitem"],li,span,div')
+      .filter(element => /^(退出登录|退出登陆|退出账号|退出|登出|logout|signout)$/.test(normalize(elementText(element))))
+      .find(element => !element.children || !Array.from(element.children).some(child =>
+        normalize(elementText(child)) === normalize(elementText(element))));
+    let button = findLogout();
+    if (!button) {
+      // Observed platform controls: PGY has several non-interactive user-info
+      // wrappers outside the clickable name; Juguang wraps the avatar in a
+      // dedicated button. Prefer those triggers over the first generic wrapper.
+      const triggerSelector = trustedDocumentUrl(location).origin === 'https://pgy.xiaohongshu.com'
+        ? '.user-info-content-name' : 'button.account_btn';
+      const menu = visibleElements(document, triggerSelector)[0] || visibleElements(document,
+        '[class*="avatar" i],[class*="user-info" i],[class*="account-info" i],[class*="user-name" i],[class*="username" i]')[0];
+      if (menu) {
+        const MouseEventCtor = root && root.MouseEvent;
+        if (MouseEventCtor && menu.dispatchEvent) {
+          menu.dispatchEvent(new MouseEventCtor('mouseover', { bubbles: true }));
+          menu.dispatchEvent(new MouseEventCtor('mouseenter', { bubbles: false }));
+        }
+        await new Promise(resolve => setTimeout(resolve, 250));
+        if (await operationCancelled(payload, 0)) return cancelledOperationResult();
+        button = findLogout();
+        if (!button) {
+          menu.click();
+          await new Promise(resolve => setTimeout(resolve, 350));
+          if (await operationCancelled(payload, 0)) return cancelledOperationResult();
+          button = findLogout();
+        }
+      }
+    }
+    if (!button) return { ok: false, code: 'XHS_LOGOUT_CONTROL_MISSING',
+      message: '未找到平台退出登录入口，请在任务页面手动退出后重试；尚未开始取数。' };
+    if (await operationCancelled(payload, 0)) return cancelledOperationResult();
+    button.click();
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (await operationCancelled(payload, 0)) return cancelledOperationResult();
+    // Confirm only logout-specific dialogs; never account deletion or unrelated actions.
+    for (const dialog of visibleElements(document, '[role="dialog"],[class*="modal" i],[class*="dialog" i]')) {
+      const text = elementText(dialog);
+      if (!/退出|登出|log\s*out|sign\s*out/i.test(text) || /注销|删除账号/.test(text)) continue;
+      const confirm = findClickable(dialog, ['确定', '确认', '退出登录', '退出', '确认退出'], true);
+      if (confirm) { confirm.click(); break; }
+    }
+    return { ok: true, logoutClicked: true };
+  }
+
   function register() {
     if (registeredListener || !root || !root.chrome || !root.chrome.runtime || !root.document) {
       return registeredListener;
@@ -420,6 +475,9 @@
         if (message.type === 'XHS_LOGIN_OPEN_ACCOUNT') {
           return openAccountLogin({ document: root.document, location: root.location }, message);
         }
+        if (message.type === 'XHS_LOGIN_LOGOUT') {
+          return logoutAccount({ document: root.document, location: root.location }, message);
+        }
         return { ok: false, message: '未知的小红书登录操作。' };
       }).then(sendResponse).catch((error) => {
         sendResponse({ ok: false, code: 'XHS_LOGIN_OPERATION_FAILED', message: '小红书登录操作失败。' });
@@ -437,6 +495,7 @@
     findLoginInputs,
     fillPasswordLogin,
     openAccountLogin,
+    logoutAccount,
     register,
   });
 });

@@ -306,8 +306,9 @@
     const monotonicNow = typeof settings.monotonicNow === 'function'
       ? settings.monotonicNow
       : () => Date.now();
-    const transitionTimeoutMs = Math.max(10, Number(settings.transitionTimeoutMs) || 15000);
-    const identityProbeTimeoutMs = Math.max(10, Number(settings.identityProbeTimeoutMs) || 1500);
+    // Allow slow MCC responses within a bounded account-transition budget.
+    const transitionTimeoutMs = Math.max(10, Number(settings.transitionTimeoutMs) || 30000);
+    const identityProbeTimeoutMs = Math.max(10, Number(settings.identityProbeTimeoutMs) || 5000);
     const probeVerification = typeof settings.probeVerification === 'function'
       ? settings.probeVerification
       : null;
@@ -881,14 +882,14 @@
           : identityProbeTimeoutMs;
         if (remaining <= 0) break;
         try {
-          const actual = await runtimePageClient.request({
+          const actual = await withinTransitionDeadline(() => runtimePageClient.request({
             tabId,
             platform: 'juguang',
             endpoint: 'accounts.current',
             payload: {},
             timeoutMs: Math.max(1, Math.min(identityProbeTimeoutMs, remaining)),
             signal,
-          });
+          }), deadlineAt, 'Juguang account identity verification timed out.', signal);
           return expectedIdentity ? validateIdentity(actual, expectedIdentity) : actual;
         } catch (error) {
           if (isAbortError(error, signal)) throw abortError(signal);

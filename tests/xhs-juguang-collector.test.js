@@ -1377,6 +1377,90 @@ test('records a switch failure, continues the remaining account, and restores th
   assert.equal(pageClient.getCurrent().vSellerId, 'fictional-main-vseller');
 });
 
+test('retries a transient account report timeout after re-verifying account identity', async () => {
+  const pageClient = createFakePageClient();
+  const originalRequest = pageClient.request;
+  let attempts = 0;
+  let probes = 0;
+  pageClient.request = async (input) => {
+    if (attempts === 1 && input.endpoint === 'accounts.current') probes++;
+    if (input.endpoint === 'reports.query' && input.payload.dataSource === 'account' &&
+        pageClient.getCurrent().advertiserId === ACCOUNTS[0].advertiserId) {
+      attempts++;
+      if (attempts === 1) {
+        const error = new Error('XHS page request timeout after 45000 ms.');
+        error.code = 'XHS_PAGE_REQUEST_TIMEOUT';
+        error.retryable = true;
+        throw error;
+      }
+    }
+    return originalRequest(input);
+  };
+  const result = await createCollector(pageClient, {retry:{retries:2,baseDelayMs:0}})
+    .collect(collectionOptions());
+  assert.equal(result.status, 'complete');
+  assert.equal(attempts, 2);
+  assert.ok(probes > 0);
+});
+
+test('exhausted report timeouts stay request failures instead of terminal schema failures', async () => {
+  const pageClient = createFakePageClient();
+  const originalRequest = pageClient.request;
+  let attempts = 0;
+  pageClient.request = async (input) => {
+    if (input.endpoint === 'reports.query' && pageClient.getCurrent().advertiserId === 1001) {
+      attempts++;
+      const error = new Error('XHS page request timeout after 45000 ms.');
+      error.code = 'XHS_PAGE_REQUEST_TIMEOUT';
+      throw error;
+    }
+    return originalRequest(input);
+  };
+  const result = await createCollector(pageClient, {retry:{retries:2,baseDelayMs:0}})
+    .collect(collectionOptions());
+  assert.equal(attempts, 3);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.accounts[0].schemaValid, true);
+  assert.ok(result.accounts[0].errors.some(e=>e.code==='report_request_failed' && e.retryable));
+  assert.ok(result.accounts.slice(1).every(a=>['complete','verified_no_spend'].includes(a.status)));
+});
+
+test('does not retry a timed-out report in a different advertiser session', async () => {
+  const pageClient = createFakePageClient();
+  const originalRequest = pageClient.request;
+  let attempts = 0;
+  pageClient.request = async (input) => {
+    if (input.endpoint === 'reports.query' && attempts === 0) {
+      attempts++;
+      pageClient.setCurrent(ACCOUNTS[1]);
+      const error = new Error('XHS page request timeout after 45000 ms.');
+      error.code = 'XHS_PAGE_REQUEST_TIMEOUT';
+      throw error;
+    }
+    return originalRequest(input);
+  };
+  const result = await createCollector(pageClient, {retry:{retries:2,baseDelayMs:0}})
+    .collect(collectionOptions());
+  assert.equal(result.accounts[0].status, 'failed');
+  assert.equal(result.accounts[0].accountSummary, null);
+  assert.ok(result.accounts[0].errors.some(e=>e.code==='account_identity_mismatch'));
+});
+
+test('a listed seller key cannot replace the initial account with a different account type', async () => {
+  const pageClient = createFakePageClient();
+  const originalRequest = pageClient.request;
+  pageClient.request = async (input) => {
+    if (input.endpoint === 'accounts.list') return {
+      accounts: [{...ACCOUNTS[1],vSellerId:ACCOUNTS[0].vSellerId},ACCOUNTS[0]],total:2,
+    };
+    return originalRequest(input);
+  };
+  const result = await createCollector(pageClient).collect(collectionOptions());
+  assert.equal(result.initialAccount.accountType, ACCOUNTS[0].accountType);
+  assert.equal(result.initialAccount.advertiserId, ACCOUNTS[0].advertiserId);
+  assert.equal(result.sessionRestore.status, 'complete');
+});
+
 test('marks a later-page interruption partial while preserving other advertiser results', async () => {
   const pageClient = createFakePageClient({
     interrupt: { account: 'fictional-child-spend', dataset: 'daily', page: 2 },

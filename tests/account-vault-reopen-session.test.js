@@ -118,6 +118,7 @@ function createHarness() {
     ownBrandTerms: ['顾家'],
     ownProductTerms: ['护腰床垫'],
     competitorTerms: ['慕思'],
+    semantic: { enabled: false },
     manualOverrides: [{
       id: 'override-1',
       scopeKey: 'store-1',

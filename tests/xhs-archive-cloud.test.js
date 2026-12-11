@@ -428,6 +428,7 @@ function createCloudEnvironment(options) {
   const source = read('web-tool/cloud-sync.js');
   const listeners = [];
   const posted = [];
+  const events = [];
   const windowObject = {
     addEventListener(type, listener) {
       if (type === 'message') listeners.push(listener);
@@ -460,7 +461,7 @@ function createCloudEnvironment(options) {
         }));
       });
     },
-    dispatchEvent() {},
+    dispatchEvent(event) { events.push(event); },
     CustomEvent: class CustomEvent {
       constructor(type, init) {
         this.type = type;
@@ -474,6 +475,7 @@ function createCloudEnvironment(options) {
     hostname: new URL(options.origin).hostname,
   };
   vm.runInNewContext(source, {
+    AbortController,
     Array,
     Date,
     JSON,
@@ -483,14 +485,17 @@ function createCloudEnvironment(options) {
     Promise,
     Set,
     URL,
-    clearTimeout,
+    clearTimeout: options.clearTimeout || clearTimeout,
     console,
     fetch: options.fetch,
     location,
-    setTimeout,
+    setTimeout: options.setTimeout || setTimeout,
     window: windowObject,
   }, { filename: 'web-tool/cloud-sync.js' });
-  return { windowObject, posted };
+  return { windowObject, posted, events, storageChanged(keys) {
+    listeners.forEach(listener => listener({ source: windowObject, origin: options.origin,
+      data: { channel: 'taobao-full-chain-tool-v1', type: 'storageChanged', keys } }));
+  } };
 }
 
 function createRunSyncScenario({ localRuns, remoteRuns, inspectPost }) {
@@ -1172,6 +1177,156 @@ test('cloud sync never emits a POST when local XHS archive contains secrets/raw/
   assert.equal(postedBodies.length, 0);
 });
 
+test('generated DMP reports upload without obsolete markers and survive a fresh extension sync', async () => {
+  const run = legacyTaobaoRun('store-run-generated-dmp-save');
+  run.snapshots.dmpPortraitSnapshotV1 = { resultSignature: 'business-defense-auto', total: 123 };
+  run.snapshots.taobaoContentDiagnosisReportV1.dmp = { resultSignature: 'old-result', total: 456 };
+  const before = JSON.stringify(run);
+  const server = loadServerRunApi();
+  const scenario = createRunSyncScenario({ localRuns: [run], remoteRuns: [], inspectPost(body) {
+    server.assertRunPayloadSafe(body.run);
+  } });
+  const environment = createCloudEnvironment({ origin: 'https://fictional-cloud.example', ...scenario });
+  const result = await environment.windowObject.TaobaoCloudSync.ready;
+  environment.windowObject.TaobaoCloudSync.stop();
+  assert.equal(result.ok, true, result.message);
+  assert.equal(scenario.uploads.length, 1);
+  assert.equal(JSON.stringify(run), before);
+  assert.equal(scenario.uploads[0].snapshots.dmpPortraitSnapshotV1.total, 123);
+  assert.equal(scenario.uploads[0].snapshots.taobaoContentDiagnosisReportV1.dmp.total, 456);
+  assert.equal('resultSignature' in scenario.uploads[0].snapshots.dmpPortraitSnapshotV1, false);
+  const freshBridge = createBridgeHarness();
+  const fresh = createCloudEnvironment({ origin: 'https://fictional-cloud.example', fetch: scenario.fetch,
+    bridge: async message => {
+      if (['listStoreRuns', 'importStoreRun'].includes(message.action)) {
+        const response = await freshBridge.request(message.action, message.payload);
+        assert.equal(response.ok, true, response.message);
+        return response.data;
+      }
+      return scenario.bridge(message);
+    } });
+  const restored = await fresh.windowObject.TaobaoCloudSync.ready;
+  fresh.windowObject.TaobaoCloudSync.stop();
+  assert.equal(restored.ok, true, restored.message);
+  assert.deepEqual(freshBridge.storage['taobaoStoreRunV1:' + run.runId].snapshots,
+    scenario.uploads[0].snapshots);
+});
+
+test('a rejected archive does not block later uploads and unsaved reports remain visible', async () => {
+  const unsafe = xhsRun('store-run-unsafe-first');
+  unsafe.snapshots[XHS_ANALYSIS_KEY].token = 'fixture-never-upload';
+  const safe = legacyTaobaoRun('store-run-safe-second');
+  const scenario = createRunSyncScenario({ localRuns: [unsafe, safe], remoteRuns: [] });
+  const environment = createCloudEnvironment({ origin: 'https://fictional-cloud.example', ...scenario });
+  const result = await environment.windowObject.TaobaoCloudSync.ready;
+  const state = environment.windowObject.TaobaoCloudSync.getState();
+  environment.windowObject.TaobaoCloudSync.stop();
+  assert.equal(result.ok, false);
+  assert.deepEqual(scenario.uploads.map(run => run.runId), [safe.runId]);
+  assert.equal(state.runSave.pending, 1);
+  assert.equal(state.runSave.confirmed, 1);
+  assert.equal(scenario.localMap.has(unsafe.runId), true);
+});
+
+test('DMP upload compatibility still rejects credentials outside the two obsolete marker paths', () => {
+  const api = loadCloudUploadApi();
+  for (const extra of [{ token: 'fixture' }, { nested: { resultSignature: 'fixture' } }]) {
+    const run = legacyTaobaoRun();
+    run.snapshots.dmpPortraitSnapshotV1 = { resultSignature: 'old-marker', ...extra };
+    assert.throws(() => api.sanitizeUploadRun(run, run.runId), /敏感/);
+  }
+});
+
+test('an HTTP success without a storage acknowledgement is not displayed as saved', async () => {
+  const run = legacyTaobaoRun('store-run-no-acknowledgement');
+  const scenario = createRunSyncScenario({ localRuns: [run], remoteRuns: [] });
+  const environment = createCloudEnvironment({ origin: 'https://fictional-cloud.example', bridge: scenario.bridge,
+    fetch: (url, init) => new URL(url).pathname === '/api/runs' && init.method === 'POST'
+      ? Promise.resolve(jsonResponse({})) : scenario.fetch(url, init) });
+  const result = await environment.windowObject.TaobaoCloudSync.ready;
+  const state = environment.windowObject.TaobaoCloudSync.getState();
+  environment.windowObject.TaobaoCloudSync.stop();
+  assert.equal(result.ok, false);
+  assert.equal(state.runSave.pending, 1);
+  assert.equal(state.runSave.confirmed, 0);
+  assert.equal(scenario.localMap.has(run.runId), true);
+});
+
+test('a newly generated archive during sync invalidates the earlier saved status', async () => {
+  const run = legacyTaobaoRun('store-run-generation-race');
+  let environment;
+  const scenario = createRunSyncScenario({ localRuns: [run], remoteRuns: [], inspectPost() {
+    environment.storageChanged(['taobaoStoreRunIndexV1']);
+  } });
+  environment = createCloudEnvironment({ origin: 'https://fictional-cloud.example', ...scenario });
+  await environment.windowObject.TaobaoCloudSync.ready;
+  const state = environment.windowObject.TaobaoCloudSync.getState();
+  environment.windowObject.TaobaoCloudSync.stop();
+  assert.equal(state.runSave.checked, false);
+});
+
+test('a timed-out POST remains local and schedules a retry', async () => {
+  const run = legacyTaobaoRun('store-run-timeout-save');
+  const scenario = createRunSyncScenario({ localRuns: [run], remoteRuns: [] });
+  const timers = new Map();
+  let timerId = 0;
+  let postStarted = false;
+  const environment = createCloudEnvironment({ origin: 'https://fictional-cloud.example', bridge: scenario.bridge,
+    setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    fetch: async (url, init) => {
+      if (new URL(url).pathname === '/api/runs' && init.method === 'POST') {
+        postStarted = true;
+        return new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+      }
+      return scenario.fetch(url, init);
+    } });
+  for (let count = 0; count < 15 && !postStarted; count++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(postStarted, true);
+  const timeout = [...timers.values()].find(timer => timer.ms === 60000);
+  assert.ok(timeout);
+  timeout.fn();
+  const result = await environment.windowObject.TaobaoCloudSync.ready;
+  assert.equal(result.ok, false);
+  assert.match(result.message, /超时/);
+  assert.equal(environment.windowObject.TaobaoCloudSync.getState().runSave.pending, 1);
+  assert.ok([...timers.values()].some(timer => timer.ms === 5000));
+  environment.windowObject.TaobaoCloudSync.stop();
+});
+
+test('failed uploads automatically retry from retained local archives and confirm server acknowledgement', async () => {
+  const run = legacyTaobaoRun('store-run-auto-retry');
+  const scenario = createRunSyncScenario({ localRuns: [run], remoteRuns: [] });
+  const timers = new Map();
+  let timerId = 0;
+  let attempts = 0;
+  const environment = createCloudEnvironment({ origin: 'https://fictional-cloud.example', bridge: scenario.bridge,
+    setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    fetch: async (url, init) => {
+      if (new URL(url).pathname === '/api/runs' && init.method === 'POST' && ++attempts === 1) {
+        return jsonResponse({ message: 'temporary outage' }, 503);
+      }
+      return scenario.fetch(url, init);
+    } });
+  const api = environment.windowObject.TaobaoCloudSync;
+  const failed = await api.ready;
+  assert.equal(failed.ok, false);
+  assert.equal(api.getState().runSave.pending, 1);
+  assert.equal(scenario.localMap.has(run.runId), true);
+  const retry = [...timers.values()].find(timer => timer.ms === 5000);
+  assert.ok(retry, 'must schedule a bounded automatic retry');
+  retry.fn();
+  for (let count = 0; count < 15 && (!api.getState().runSave || api.getState().runSave.pending); count++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  api.stop();
+  assert.equal(attempts, 2);
+  assert.equal(scenario.remoteMap.has(run.runId), true);
+  assert.equal(api.getState().runSave.pending, 0);
+  assert.equal(api.getState().runSave.confirmed, 1);
+});
+
 test('cloud server run guard is recursive, size-aware, and accepts legacy/XHS compact archives', () => {
   const server = loadServerRunApi();
   assert.equal(typeof server.assertRunPayloadSafe, 'function', 'runs.ts must export assertRunPayloadSafe');
@@ -1199,6 +1354,87 @@ test('cloud server run guard is recursive, size-aware, and accepts legacy/XHS co
   );
 });
 
+test('legacy DMP downloads remove only obsolete markers without mutating the archive', async () => {
+  const server = loadServerRunApi();
+  const run = legacyTaobaoRun();
+  run.snapshots.dmpPortraitSnapshotV1 = { resultSignature: 'business-defense-auto', total: 123 };
+  run.snapshots.taobaoContentDiagnosisReportV1.dmp = { resultSignature: 'old-result-marker', total: 456 };
+  const original = JSON.stringify(run);
+  assert.throws(() => server.assertRunPayloadSafe(run), { code: 'RUN_CONTAINS_SECRET' });
+  const normalized = server.normalizeLegacyRunForDownload(run);
+  assert.equal(JSON.stringify(run), original);
+  assert.equal(normalized.snapshots.dmpPortraitSnapshotV1.total, 123);
+  assert.equal(normalized.snapshots.taobaoContentDiagnosisReportV1.dmp.total, 456);
+  assert.equal('resultSignature' in normalized.snapshots.dmpPortraitSnapshotV1, false);
+  assert.equal('resultSignature' in normalized.snapshots.taobaoContentDiagnosisReportV1.dmp, false);
+  assert.doesNotThrow(() => server.assertRunPayloadSafe(normalized));
+  assert.equal(server.normalizeLegacyRunForDownload(normalized), normalized);
+  const bridge = createBridgeHarness();
+  const response = await bridge.request('importStoreRun', { run: normalized });
+  assert.equal(response.ok, true, response.message);
+});
+
+test('legacy DMP download compatibility never bypasses other credential guards', () => {
+  const server = loadServerRunApi();
+  for (const extra of [{ token: 'fixture' }, { nested: { resultSignature: 'fixture' } }]) {
+    const run = legacyTaobaoRun();
+    run.snapshots.dmpPortraitSnapshotV1 = { resultSignature: 'old-result-marker', ...extra };
+    assert.throws(() => server.assertRunPayloadSafe(server.normalizeLegacyRunForDownload(run)),
+      { code: 'RUN_CONTAINS_SECRET' });
+  }
+  for (const value of [null, [], {}, legacyTaobaoRun(), xhsRun()]) {
+    assert.equal(server.normalizeLegacyRunForDownload(value), value);
+  }
+});
+
+test('GET restores legacy DMP archives while retaining auth, integrity and secret rejection', async () => {
+  const server = loadServerRunApi();
+  const ts = require(path.join(root, 'cloud-tool/node_modules/typescript'));
+  const compiled = ts.transpileModule(read('cloud-tool/app/api/runs/[id]/route.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const run = legacyTaobaoRun();
+  run.snapshots.dmpPortraitSnapshotV1 = { resultSignature: 'business-defense-auto', total: 123 };
+  let plaintext = JSON.stringify(run);
+  let denied = false;
+  let queries = 0;
+  const row = { id: run.runId, blobKey: 'fixture', payloadSha256: await server.sha256Hex(plaintext) };
+  const db = { select() { return { from() { return { where() { return {
+    async limit() { return ++queries % 2 === 1 ? [] : [row]; },
+  }; } }; } }; } };
+  class ApiError extends Error {
+    constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+  }
+  const dependencies = {
+    'drizzle-orm': { eq() {} },
+    '@/app/server/authz': { async requireSession() { if (denied) throw new ApiError(401, 'UNAUTHORIZED'); } },
+    '@/app/server/audit': {},
+    '@/app/server/http': { ApiError, withApiErrors: fn => fn(), jsonResponse: value => value },
+    '@/app/server/runs': { ...server, serializeRunMetadata: value => ({ runId: value.id }) },
+    '@/app/server/run-crypto': { async decryptRunPayload() { return plaintext; } },
+    '@/app/server/run-deletion': {},
+    '@/runtime-db': { getDb: () => db, getRunsBucket: () => ({ async get() { return { async text() { return 'fixture-envelope'; } }; } }) },
+    '@/db/schema': { runs: { id: 'id' }, runDeletions: { runId: 'runId' } },
+  };
+  const moduleObject = { exports: {} };
+  vm.runInNewContext(compiled, { module: moduleObject, exports: moduleObject.exports, require: id => {
+    assert.ok(id in dependencies, id); return dependencies[id];
+  } });
+  const get = () => moduleObject.exports.GET({}, { params: Promise.resolve({ id: run.runId }) });
+  const result = await get();
+  assert.equal(result.run.snapshots.dmpPortraitSnapshotV1.total, 123);
+  assert.equal('resultSignature' in result.run.snapshots.dmpPortraitSnapshotV1, false);
+  denied = true;
+  await assert.rejects(get, { code: 'UNAUTHORIZED' });
+  denied = false;
+  row.payloadSha256 = 'tampered';
+  await assert.rejects(get, { code: 'RUN_BODY_INTEGRITY_FAILED' });
+  run.snapshots.dmpPortraitSnapshotV1.token = 'fixture-token';
+  plaintext = JSON.stringify(run);
+  row.payloadSha256 = await server.sha256Hex(plaintext);
+  await assert.rejects(get, { code: 'RUN_CONTAINS_SECRET' });
+});
+
 test('cloud server validates run payloads on both POST import and GET export', () => {
   const runsSource = read('cloud-tool/app/server/runs.ts');
   const postRoute = read('cloud-tool/app/api/runs/route.ts');
@@ -1216,6 +1452,12 @@ test('cloud server validates run payloads on both POST import and GET export', (
   );
   const parsedIndex = getRoute.indexOf('JSON.parse(text)');
   const guardIndex = getRoute.indexOf('assertRunPayloadSafe(run)', parsedIndex);
+  const normalizeIndex = getRoute.indexOf('run = normalizeLegacyRunForDownload(run)', parsedIndex);
+  assert.ok(getRoute.indexOf('await sha256Hex(text)') < parsedIndex &&
+    normalizeIndex > parsedIndex && normalizeIndex < guardIndex,
+    'verify original integrity before normalizing legacy markers, then enforce credential policy');
+  assert.equal(postRoute.includes('normalizeLegacyRunForDownload'), false,
+    'legacy compatibility must not weaken upload validation');
   const responseIndex = getRoute.indexOf('jsonResponse({ run', parsedIndex);
   assert.ok(parsedIndex >= 0 && guardIndex > parsedIndex && responseIndex > guardIndex,
     'server GET must validate decrypted run before export');

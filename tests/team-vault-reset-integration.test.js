@@ -241,7 +241,7 @@ function createHarness(options = {}) {
       async open() {
         return {
           value: clone(options.decryptedVault || {
-            schema: 4,
+            schema: 5,
             accountGroups: [],
             storeGroups: [],
             stores: [],

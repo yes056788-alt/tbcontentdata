@@ -435,7 +435,7 @@ function createAccountsHarness(options = {}) {
         if (options.wrongPassword) throw new Error('主密码错误或账号库已损坏。');
         return {
           value: {
-            schema: 4,
+            schema: 5,
             accountGroups: [],
             storeGroups: [],
             stores: [],

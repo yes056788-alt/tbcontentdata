@@ -1049,11 +1049,13 @@
           if (!indexes.includes(groupIndex)) indexes.push(groupIndex);
         });
       });
-      const pageSize = 100;
+      // Respect the page's known pagination contract (some accounts only accept 10/20).
+      const pageSize = Math.max(1, Math.min(100,
+        Number(capturedCtx.contentEffectivePageSize || capturedCtx.contentPageSize) || 100));
       const pagesPerRound = 3;
       const maxPagesPerAsset = 240;
       const startedAt = Date.now();
-      const deadline = startedAt + 90000;
+      const deadline = startedAt + 240000;
       const filteredDeadline = Math.min(deadline, startedAt + 15000);
       const assets = [
         { code: 'self', name: '自制内容' },
@@ -1282,27 +1284,42 @@
         directLookupMatched = Math.max(0, matchedGroups.size - matchedBefore);
       };
 
-      const scanState = async (state) => {
+      const scanState = async (state, phaseDeadline) => {
         if (state.done || matchedGroups.size >= targetGroups.length) return;
         const remainingPages = maxPagesPerAsset - state.pagesFetched;
         if (remainingPages <= 0) {
           state.done = true;
           state.capped = true;
+          state.reason = 'page_limit';
           return;
         }
         const pageCount = Math.min(pagesPerRound, remainingPages);
         const pages = Array.from({ length: pageCount }, (_, index) => state.nextPage + index);
-        const settled = await Promise.allSettled(pages.map(pageNo => fetchContentPage(
-          pageNo,
-          pageSize,
-          state.conditions,
-          capturedCtx.timeRangeType,
-          capturedCtx.contentScene,
-          capturedCtx.contentRequestTemplate
-        )));
+        const requestPage = (pageNo) => fetchContentPage(
+          pageNo, pageSize, state.conditions, capturedCtx.timeRangeType,
+          capturedCtx.contentScene, capturedCtx.contentRequestTemplate,
+          Math.max(1, Math.min(12000, phaseDeadline - Date.now()))
+        );
+        const settled = await Promise.allSettled(pages.map(requestPage));
         throwTerminalMtopAccessError(settled);
-        state.nextPage += pageCount;
         state.pagesFetched += pageCount;
+        // Retry only the failed pages. Never advance over a hole in a successful batch.
+        for (let attempt = 0; attempt < 2 && Date.now() < phaseDeadline; attempt += 1) {
+          const failedIndexes = settled.flatMap((result, index) => result.status === 'rejected' ? [index] : []);
+          if (!failedIndexes.length) break;
+          const retried = await Promise.allSettled(failedIndexes.map(index => requestPage(pages[index])));
+          throwTerminalMtopAccessError(retried);
+          state.retryCount = (state.retryCount || 0) + retried.length;
+          retried.forEach((result, index) => { settled[failedIndexes[index]] = result; });
+        }
+        const missingPages = settled.flatMap((result, index) => result.status === 'rejected' ? [pages[index]] : []);
+        state.nextPage = missingPages.length ? Math.min(...missingPages) : state.nextPage + pageCount;
+        if (missingPages.length) {
+          state.done = true;
+          state.failed = true;
+          state.reason = 'page_request_failed';
+          state.missingPages = missingPages;
+        }
 
         const responses = settled.flatMap((result, index) => (
           result.status === 'fulfilled'
@@ -1323,6 +1340,17 @@
         let anyHasMore = false;
         responses.forEach(({ response, pageNo }) => {
           const responseRows = pageRows(response);
+          const signature = responseRows.map(contentRowKey).filter(Boolean).join('|');
+          if (signature) {
+            if (!state.pageSignatures) state.pageSignatures = new Map();
+            const previousPage = state.pageSignatures.get(signature);
+            if (previousPage != null && previousPage !== pageNo) {
+              state.done = true;
+              state.failed = true;
+              state.reason = 'repeated_page';
+            }
+            state.pageSignatures.set(signature, pageNo);
+          }
           lastPageRows = responseRows;
           roundRows += responseRows.length;
           state.scannedCount += responseRows.length;
@@ -1354,7 +1382,7 @@
             if (isFinalPhase) timedOut = true;
             break;
           }
-          await Promise.all(activeStates.map(scanState));
+          await Promise.all(activeStates.map(state => scanState(state, phaseDeadline)));
           rounds += 1;
           postProgress(phase);
         }
@@ -1383,6 +1411,20 @@
       resolveUniqueTitleMatches();
 
       const coverageStates = fallbackUsed ? [fallbackState] : states;
+      const allMatched = matchedGroups.size >= targetGroups.length;
+      const complete = allMatched || coverageStates.every(state => state.done && !state.capped && !state.failed);
+      timedOut = !complete && (timedOut || Date.now() >= deadline);
+      const scanDiagnostics = {
+        durationMs: Date.now() - startedAt,
+        budgetMs: deadline - startedAt,
+        pageSize,
+        states: states.map(state => ({
+          asset: state.code, pagesFetched: state.pagesFetched, scannedCount: state.scannedCount,
+          nextPage: state.nextPage, done: state.done, failed: state.failed, capped: state.capped,
+          reason: state.reason || (allMatched ? 'targets_matched' : (!state.done ? 'time_limit' : 'exhausted')),
+          retryCount: state.retryCount || 0, missingPages: state.missingPages || [],
+        })),
+      };
       const mappingPairCounts = new Map();
       rows.forEach((row) => {
         const groups = row && row.__ghMatch && Array.isArray(row.__ghMatch.targetGroups)
@@ -1448,14 +1490,11 @@
           states.reduce((sum, state) => sum + state.scannedCount, 0),
         pagesFetched: directPagesFetched +
           states.reduce((sum, state) => sum + state.pagesFetched, 0),
-        complete: matchedGroups.size >= targetGroups.length || (
-          !timedOut &&
-          coverageStates.every(state => state.done) &&
-          coverageStates.every(state => !state.capped && !state.failed)
-        ),
+        complete,
         timedOut,
-        capped: states.some(state => state.capped),
-        failed: states.some(state => state.failed),
+        capped: !allMatched && coverageStates.some(state => state.capped),
+        failed: !allMatched && coverageStates.some(state => state.failed),
+        scanDiagnostics,
         fallbackUsed,
         directLookupUsed,
         directLookupMatched,
@@ -2642,6 +2681,7 @@
             timedOut: syncResult.timedOut,
             capped: syncResult.capped,
             failed: syncResult.failed,
+            scanDiagnostics: syncResult.scanDiagnostics,
             fallbackUsed: syncResult.fallbackUsed,
             directLookupUsed: syncResult.directLookupUsed,
             directLookupMatched: syncResult.directLookupMatched,

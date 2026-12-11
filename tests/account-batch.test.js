@@ -17,7 +17,7 @@ const reportHtml = fs.readFileSync(path.join(root, 'web-tool', 'report.html'), '
 const vaultSource = fs.readFileSync(path.join(root, 'web-tool', 'account-vault.js'), 'utf8');
 const server = fs.readFileSync(path.join(root, 'web-tool', 'server.mjs'), 'utf8');
 
-assert.equal(manifest.version, '2.37.52');
+assert.equal(manifest.version, '2.37.76');
 assert.ok(manifest.host_permissions.includes('https://oapi.dingtalk.com/*'));
 assert.ok(manifest.content_scripts.some((entry) => (
   entry.matches.includes('*://adstar.alimama.com/*') && entry.js.includes('xinghe-content-script.js')
@@ -56,7 +56,7 @@ assert.match(page, /request\('getAccountManagementSession'/);
 assert.match(page, /request\('encryptAccountVaultFromSession'/);
 assert.match(page, /request\('lockAccountVault'/);
 assert.match(page, /TaobaoAccountVault\.encryptForSession\(snapshot, password\)/);
-assert.match(page, /schema: 4/);
+assert.match(page, /schema: 5/);
 assert.match(page, /needsVaultMigration/);
 assert.match(page, /resolveStoreForAccount/);
 assert.match(page, /data-add-account-group/);
@@ -930,12 +930,13 @@ function verifyVaultMigration() {
   };
   assert.equal(context.needsMigration(legacy), true);
   const migrated = context.normalize(legacy);
-  assert.equal(migrated.schema, 4);
+  assert.equal(migrated.schema, 5);
   assert.equal(migrated.stores.length, 1);
   assert.equal(migrated.stores[0].groupId, 'store-group-1');
   assert.deepEqual(JSON.parse(JSON.stringify(migrated.stores[0].credentialBindings)), {
     taobaoAccountId: '',
     xiaohongshuAccountId: 'account-3',
+    xiaohongshuAccountIds: ['account-3'],
   });
   assert.equal(migrated.accounts.length, 3);
   assert.equal(migrated.accounts[0].storeId, migrated.accounts[1].storeId);
@@ -1046,13 +1047,14 @@ function verifyAccountSessionSelection() {
     ],
     notification: {},
   });
-  assert.equal(vault.schema, 4);
+  assert.equal(vault.schema, 5);
   assert.deepEqual(Array.from(vault.accounts, (account) => account.id), [
     'account-1', 'account-5', 'account-2', 'account-3', 'account-4',
   ]);
   assert.deepEqual(JSON.parse(JSON.stringify(vault.stores[0].credentialBindings)), {
     taobaoAccountId: 'account-1',
     xiaohongshuAccountId: 'account-4',
+    xiaohongshuAccountIds: ['account-4'],
   });
   assert.equal(vault.stores[2].credentialBindings.xiaohongshuAccountId, '');
   assert.equal(vault.accounts[0].label, '一号店主账号');

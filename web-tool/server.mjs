@@ -3,11 +3,19 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createLocalCommentClassificationHandler } from './qwen-comment-classifier.mjs';
+import { createLocalQwenClassificationHandler } from './qwen-search-classifier.mjs';
+import { createLocalQwenApiSettings, loadOrCreateLocalEncryptionKey } from './qwen-api-settings.mjs';
+import { homedir } from 'node:os';
 const here = dirname(fileURLToPath(import.meta.url));
 const extensionRoot = dirname(here);
 const host = '127.0.0.1';
 const port = 3400;
 const commentClassificationHandler = createLocalCommentClassificationHandler();
+const qwenEncryptionKey = await loadOrCreateLocalEncryptionKey(join(homedir(), '.tbdata', 'qwen-cookie.key'));
+const qwenSettings = createLocalQwenApiSettings({ encryptionKey: qwenEncryptionKey });
+const qwenClassificationHandler = createLocalQwenClassificationHandler({
+  apiKeyResolver: qwenSettings.resolveApiKey, credentialVersionKey: qwenEncryptionKey,
+});
 
 async function localFetchRequest(request, url, maximumBytes) {
   const chunks = [];
@@ -64,6 +72,17 @@ const routes = new Map([
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url || '/', 'http://localhost');
+  if (['/api/qwen-settings', '/api/search-keyword-classifications'].includes(url.pathname)) {
+    try {
+      const localRequest = await localFetchRequest(request, url, url.pathname === '/api/qwen-settings' ? 8192 : 100000);
+      await writeFetchResponse(response, await (url.pathname === '/api/qwen-settings'
+        ? qwenSettings.handle(localRequest) : qwenClassificationHandler(localRequest)));
+    } catch (error) {
+      await writeFetchResponse(response, Response.json({ error: { code: 'LOCAL_REQUEST_FAILED',
+        message: '请求失败，请检查请求大小后重试。' } }, { status: error.message === 'PAYLOAD_TOO_LARGE' ? 413 : 500 }));
+    }
+    return;
+  }
   if (url.pathname === '/health') {
     response.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',

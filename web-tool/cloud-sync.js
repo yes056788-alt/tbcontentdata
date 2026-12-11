@@ -84,6 +84,7 @@
     syncing: false,
     lastSyncedAt: 0,
     lastError: '',
+    runSave: null,
     canDeleteRuns: false,
     permissions: null,
     role: '',
@@ -100,6 +101,8 @@
   let startPromise = null;
   let syncPromise = null;
   let rerunRequested = false;
+  let syncRetryAttempt = 0;
+  let runIndexEpoch = 0;
   let syncTimer = 0;
   let teamSessionHeartbeatTimer = 0;
   let teamSessionHeartbeatPromise = null;
@@ -500,6 +503,7 @@
       ownBrandTerms: classificationTerms(value.ownBrandTerms, 200, 64),
       ownProductTerms: classificationTerms(value.ownProductTerms, 200, 64),
       competitorTerms: classificationTerms(value.competitorTerms, 200, 64),
+      semantic: { enabled: Boolean(value.semantic && value.semantic.enabled === true) },
       manualOverrides,
       revision: classificationInteger(value.revision, 2147483647),
       updatedAt: classificationInteger(value.updatedAt),
@@ -714,10 +718,18 @@
   }
 
   function sanitizeUploadRun(value, expectedRunId) {
-    if (!isPlainObject(value) || containsSensitiveRunField(value)) {
+    const cloned = safeJson(value, MAX_RUN_BYTES, '本地历史归档').value;
+    // These two DMP result markers are not needed by reports. Remove them from
+    // the upload copy only; never exempt arbitrary signature/credential fields.
+    const snapshots = isPlainObject(cloned && cloned.snapshots) ? cloned.snapshots : {};
+    if (isPlainObject(snapshots.dmpPortraitSnapshotV1)) {
+      delete snapshots.dmpPortraitSnapshotV1.resultSignature;
+    }
+    const report = snapshots.taobaoContentDiagnosisReportV1;
+    if (isPlainObject(report) && isPlainObject(report.dmp)) delete report.dmp.resultSignature;
+    if (!isPlainObject(cloned) || containsSensitiveRunField(cloned)) {
       throw new Error('本地历史归档无效或包含不应上传的敏感凭据或签名链接。');
     }
-    const cloned = safeJson(value, MAX_RUN_BYTES, '本地历史归档').value;
     const runId = sanitizeRunId(cloned.runId);
     if (!runId || runId !== expectedRunId) throw new Error('本地历史归档编号不一致。');
     if (!isPlainObject(cloned.snapshots) || !isPlainObject(cloned.account)) {
@@ -762,6 +774,7 @@
       syncing: state.syncing,
       lastSyncedAt: state.lastSyncedAt,
       lastError: state.lastError,
+      runSave: state.runSave ? Object.assign({}, state.runSave) : null,
       role: state.role,
       vaultScopeId: state.vaultScopeId,
       vaultLockEpoch: state.vaultLockEpoch,
@@ -794,6 +807,28 @@
   }
 
   async function requestJson(path, options, maxBytes) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const externalSignal = options && options.signal;
+    const abortFromCaller = () => controller && controller.abort();
+    let timedOut = false;
+    if (externalSignal && controller) {
+      if (externalSignal.aborted) abortFromCaller();
+      else externalSignal.addEventListener('abort', abortFromCaller, { once: true });
+    }
+    const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, 60000) : null;
+    try {
+      return await requestJsonOnce(path, Object.assign({}, options || {},
+        controller ? { signal: controller.signal } : {}), maxBytes);
+    } catch (error) {
+      if (timedOut) throw new Error('服务器请求超时，尚未确认保存，将自动重试。');
+      throw error;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (externalSignal && controller) externalSignal.removeEventListener('abort', abortFromCaller);
+    }
+  }
+
+  async function requestJsonOnce(path, options, maxBytes) {
     const url = new URL(path, location.origin);
     if (url.origin !== location.origin) throw new Error('云同步只允许访问当前站点。');
     const request = Object.assign({
@@ -1482,6 +1517,7 @@
 
   async function syncRuns(permissions, conflicts) {
     if (!permissions.canReadRuns) return { uploaded: 0, downloaded: 0 };
+    const indexEpoch = runIndexEpoch;
     const localResponse = await requestBridge('listStoreRuns', {}, 30000);
     const allLocalItems = (Array.isArray(localResponse && localResponse.runs) ? localResponse.runs : [])
       .slice(0, 1000).map(sanitizeRunMetadata).filter(Boolean);
@@ -1506,45 +1542,88 @@
     const remoteMap = new Map(remoteItems.map((item) => [item.runId, item]));
     let uploaded = 0;
     let downloaded = 0;
+    let pending = localItems.filter(item => !remoteMap.has(item.runId)).length;
+    let confirmed = localItems.length - pending;
+    const errors = [];
+    const publish = () => emit('run-save-progress', {
+      runSave: { checked: indexEpoch === runIndexEpoch, pending, confirmed },
+    });
+    const recordError = (error) => {
+      if (error && (error.status === 401 || error.status === 403)) throw error;
+      errors.push(error);
+    };
+    publish();
+    if (pending && !permissions.canWriteRuns) {
+      errors.push(new Error('当前账号没有上传报告的权限，请使用有写入权限的账号。'));
+    }
     if (permissions.canWriteRuns) {
       for (const metadata of localItems) {
         if (remoteMap.has(metadata.runId) || pendingRunDeletions.has(metadata.runId)) continue;
-        const full = await requestBridge('getStoreRun', { runId: metadata.runId }, 45000);
-        if (pendingRunDeletions.has(metadata.runId)) continue;
-        if (!full || !full.run) continue;
-        const run = sanitizeUploadRun(full.run, metadata.runId);
         try {
-          await requestJson('/api/runs', {
+          const full = await requestBridge('getStoreRun', { runId: metadata.runId }, 45000);
+          if (pendingRunDeletions.has(metadata.runId)) continue;
+          if (!full || !full.run) throw new Error('本地报告正文暂不可读，请勿卸载插件。');
+          const run = sanitizeUploadRun(full.run, metadata.runId);
+          const acknowledgement = unwrapResponse(await requestJson('/api/runs', {
             method: 'POST',
             body: { run, metadata, expectedAbsent: true },
-          }, MAX_API_BYTES);
+          }, MAX_API_BYTES));
+          if (!acknowledgement || acknowledgement.stored !== true) {
+            throw new Error('服务器尚未确认报告已保存，将自动重试。');
+          }
           uploaded += 1;
+          confirmed += 1;
+          pending -= 1;
+          publish();
         } catch (error) {
           if (error.status === 410) {
             await requestBridge('deleteStoreRun', { runId: metadata.runId }, 30000);
             deleted += 1;
+            pending -= 1;
+            publish();
             continue;
           }
-          if (error.status !== 409) throw error;
-          conflicts.push('run:' + metadata.runId + ':remote-created');
+          if (error.status === 409) {
+            // A concurrent tab may have committed this archive. Confirm its
+            // existence instead of treating any conflict as successful storage.
+            try {
+              const response = unwrapResponse(await requestJson('/api/runs/' + encodeURIComponent(metadata.runId), {}, MAX_API_BYTES));
+              if (!isPlainObject(response && response.run) || response.run.runId !== metadata.runId) {
+                throw new Error('服务器报告确认失败，将自动重试。');
+              }
+              confirmed += 1;
+              pending -= 1;
+              publish();
+              conflicts.push('run:' + metadata.runId + ':remote-created');
+            } catch (confirmationError) { recordError(confirmationError); }
+          } else recordError(error);
         }
       }
     }
     for (const metadata of remoteItems) {
-      if (localMap.has(metadata.runId) || pendingRunDeletions.has(metadata.runId)) continue;
-      const response = unwrapResponse(await requestJson('/api/runs/' + encodeURIComponent(metadata.runId), {}, MAX_API_BYTES));
-      if (pendingRunDeletions.has(metadata.runId)) continue;
-      const run = isPlainObject(response) && Object.prototype.hasOwnProperty.call(response, 'run')
-        ? response.run
-        : response;
-      if (!isPlainObject(run) || sanitizeRunId(run.runId) !== metadata.runId) {
-        throw new Error('云端历史归档编号不一致。');
-      }
-      const result = await requestBridge('importStoreRun', { runId: metadata.runId, run }, 60000);
-      if (result && result.imported) downloaded += 1;
-      else if (result && result.reason === 'local-newer-or-equal') {
-        conflicts.push('run:' + metadata.runId + ':local-newer');
-      }
+      const localMetadata = localMap.get(metadata.runId);
+      if (pendingRunDeletions.has(metadata.runId) ||
+          (localMetadata && runFreshness(localMetadata) >= runFreshness(metadata))) continue;
+      try {
+        const response = unwrapResponse(await requestJson('/api/runs/' + encodeURIComponent(metadata.runId), {}, MAX_API_BYTES));
+        if (pendingRunDeletions.has(metadata.runId)) continue;
+        const run = isPlainObject(response) && Object.prototype.hasOwnProperty.call(response, 'run')
+          ? response.run
+          : response;
+        if (!isPlainObject(run) || sanitizeRunId(run.runId) !== metadata.runId) {
+          throw new Error('云端历史归档编号不一致。');
+        }
+        const result = await requestBridge('importStoreRun', { runId: metadata.runId, run }, 60000);
+        if (result && result.imported) downloaded += 1;
+        else if (result && result.reason === 'local-newer-or-equal') {
+          conflicts.push('run:' + metadata.runId + ':local-newer');
+        }
+      } catch (error) { recordError(error); }
+    }
+    publish();
+    if (errors.length) {
+      throw new Error((pending ? '有 ' + pending + ' 份报告尚未保存到服务器，请勿卸载插件。' : '') +
+        '同步未完成，将自动重试：' + String(errors[0].message || errors[0]));
     }
     return Object.assign({ uploaded, downloaded }, deleted ? { deleted } : {});
   }
@@ -1591,7 +1670,7 @@
 
   async function performSync() {
     const syncVaultAuthEpoch = vaultAuthEpoch;
-    emit('sync-start', { syncing: true, lastError: '', conflicts: [] });
+    emit('sync-start', { syncing: true, lastError: '', conflicts: [], runSave: null });
     const conflicts = [];
     try {
       const sessionResponse = await requestJson('/api/session');
@@ -1701,7 +1780,16 @@
       rerunRequested = true;
       return syncPromise;
     }
-    syncPromise = performSync().finally(() => {
+    clearTimeout(syncTimer);
+    syncPromise = performSync().then((result) => {
+      syncRetryAttempt = 0;
+      return result;
+    }).catch((error) => {
+      if (!error || (error.status !== 401 && error.status !== 403)) {
+        scheduleSync(Math.min(60000, 5000 * Math.pow(2, Math.min(syncRetryAttempt++, 4))));
+      }
+      throw error;
+    }).finally(() => {
       syncPromise = null;
       if (rerunRequested) {
         rerunRequested = false;
@@ -1765,11 +1853,21 @@
       return;
     }
     if (message.type === 'storageChanged' && Array.isArray(message.keys) &&
-        message.keys.some((key) => SYNC_KEYS.has(key))) scheduleSync(1200);
+        message.keys.some((key) => SYNC_KEYS.has(key))) {
+      if (message.keys.includes(RUN_INDEX_KEY)) {
+        runIndexEpoch += 1;
+        emit('run-save-pending', { runSave: null });
+      }
+      scheduleSync(1200);
+    }
   });
 
+  window.addEventListener('online', () => scheduleSync(100));
   window.addEventListener('focus', () => {
-    if (teamSessionHeartbeatEnabled()) revalidateTeamSession().catch(() => {});
+    if (teamSessionHeartbeatEnabled()) {
+      scheduleSync(100);
+      revalidateTeamSession().catch(() => {});
+    }
   });
   if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', () => {

@@ -185,6 +185,8 @@ function createReportHarness(options) {
   windowObject.self = windowObject;
   windowObject.top = windowObject;
   const document = {
+    // Browser DOM cleanup is covered by the isolated export smoke test.
+    createElement() { return { innerHTML: '', content: { querySelectorAll() { return []; } } }; },
     documentElement: { classList: { add() {} } },
     getElementById(id) { return elements.get(id) || null; },
   };
@@ -902,7 +904,7 @@ test('both interactive report export and workbook export include XHS analysis da
   assertContains(dashboard, /小红书经营数据/, 'workbook must include an XHS operating-data sheet');
   for (const sheetName of [
     '小红书账户总览', '蒲公英月度', '蒲公英粉丝量级', '聚光分析',
-    '星河汇总', '星河项目任务', '笔记全链路', '小红书质量说明',
+    '星河汇总', '星河项目任务', '笔记全链路', '蒲公英搜索词分类',
   ]) {
     assertContains(dashboard, new RegExp(sheetName), `workbook must include ${sheetName}`);
   }

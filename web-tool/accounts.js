@@ -76,7 +76,7 @@
 
   function defaultVault() {
     return {
-      schema: 4,
+      schema: 5,
       accountGroups: [],
       storeGroups: [],
       stores: [],
@@ -212,6 +212,7 @@
       ownBrandTerms: classificationTerms(value.ownBrandTerms, 200, 64),
       ownProductTerms: classificationTerms(value.ownProductTerms, 200, 64),
       competitorTerms: classificationTerms(value.competitorTerms, 200, 64),
+      semantic: { enabled: Boolean(value.semantic && value.semantic.enabled === true) },
       manualOverrides,
       revision: classificationInteger(value.revision, 2147483647),
       updatedAt: classificationInteger(value.updatedAt),
@@ -220,7 +221,7 @@
 
   function needsVaultMigration(value) {
     const source = value && typeof value === 'object' ? value : {};
-    if (Number(source.schema) !== 4 || !Array.isArray(source.stores)) return true;
+    if (Number(source.schema) !== 5 || !Array.isArray(source.stores)) return true;
     if (source.stores.some((store) => !store || !store.credentialBindings)) return true;
     return (Array.isArray(source.accounts) ? source.accounts : []).some((account) => (
       !account || !account.storeId || !['taobao', 'xiaohongshu'].includes(account.platform) || !account.label
@@ -249,13 +250,20 @@
       const bindings = store.credentialBindings && typeof store.credentialBindings === 'object'
         ? store.credentialBindings
         : {};
-      const next = { taobaoAccountId: '', xiaohongshuAccountId: '' };
+      const next = { taobaoAccountId: '', xiaohongshuAccountId: '', xiaohongshuAccountIds: [] };
       ['taobao', 'xiaohongshu'].forEach((platform) => {
         const key = credentialBindingKey(platform);
         const candidates = values.filter((account) => (
           account.storeId === store.id && account.platform === platform && account.enabled !== false
         ));
         const requested = String(bindings[key] || '');
+        if (platform === 'xiaohongshu') {
+          const ids = Array.isArray(bindings.xiaohongshuAccountIds) ? bindings.xiaohongshuAccountIds : requested ? [requested] : [];
+          next.xiaohongshuAccountIds = [...new Set(ids)].filter(id => candidates.some(account => account.id === id));
+          if (inferUnique && !next.xiaohongshuAccountIds.length && candidates.length === 1) next.xiaohongshuAccountIds = [candidates[0].id];
+          next[key] = next.xiaohongshuAccountIds[0] || '';
+          return;
+        }
         if (requested && candidates.some((account) => account.id === requested)) next[key] = requested;
         else if (inferUnique && candidates.length === 1) next[key] = candidates[0].id;
       });
@@ -289,6 +297,9 @@
         credentialBindings: {
           taobaoAccountId: String(item.credentialBindings && item.credentialBindings.taobaoAccountId || '').slice(0, 100),
           xiaohongshuAccountId: String(item.credentialBindings && item.credentialBindings.xiaohongshuAccountId || '').slice(0, 100),
+          xiaohongshuAccountIds: Array.isArray(item.credentialBindings && item.credentialBindings.xiaohongshuAccountIds)
+            ? item.credentialBindings.xiaohongshuAccountIds : item.credentialBindings && item.credentialBindings.xiaohongshuAccountId
+              ? [item.credentialBindings.xiaohongshuAccountId] : [],
         },
         createdAt: String(item.createdAt || nowIso()),
         updatedAt: String(item.updatedAt || nowIso()),
@@ -352,7 +363,7 @@
     reconcileCredentialBindings(stores, accounts, sourceSchema < 4);
 
     return {
-      schema: 4,
+      schema: 5,
       accountGroups,
       storeGroups,
       stores,
@@ -520,6 +531,7 @@
   function isDefaultCredential(account, store) {
     if (!account || !store) return false;
     const bindings = store.credentialBindings || {};
+    if (account.platform === 'xiaohongshu') return (bindings.xiaohongshuAccountIds || [bindings.xiaohongshuAccountId]).includes(account.id);
     return bindings[credentialBindingKey(account.platform)] === account.id;
   }
 
@@ -672,7 +684,7 @@
       : '用于蒲公英与聚光一键登录';
     $('#defaultCredentialLabel').textContent = isTaobao
       ? '设为该店铺淘宝默认登录账号（星河及淘宝平台）'
-      : '设为该店铺小红书默认登录账号（蒲公英 + 聚光共用）';
+      : '参与该店铺取数（可选多个小红书账号，依次采集蒲公英和聚光）';
     $('#loginUsername').placeholder = isTaobao ? '淘宝账号 / 手机号' : '小红书登录邮箱';
     $('#accountDialogTitle').textContent = ($('#accountId').value ? '编辑' : '新增') +
       accountPlatformLabel($('#accountPlatform').value) + '账号';
@@ -764,6 +776,9 @@
     };
     if (existing && previousStoreId) {
       const previousStore = storeById(previousStoreId);
+      if (previousStore && previousStore.credentialBindings && previousPlatform === 'xiaohongshu') {
+        previousStore.credentialBindings.xiaohongshuAccountIds = (previousStore.credentialBindings.xiaohongshuAccountIds || []).filter(id => id !== existing.id);
+      }
       const previousKey = credentialBindingKey(previousPlatform);
       if (previousStore && previousStore.credentialBindings && previousStore.credentialBindings[previousKey] === existing.id) {
         previousStore.credentialBindings[previousKey] = '';
@@ -774,7 +789,12 @@
     reconcileCredentialBindings(vaultData.stores, vaultData.accounts, false);
     const key = credentialBindingKey(platform);
     store.credentialBindings = store.credentialBindings || { taobaoAccountId: '', xiaohongshuAccountId: '' };
-    if ($('#defaultCredential').checked && value.enabled) store.credentialBindings[key] = value.id;
+    if (platform === 'xiaohongshu') {
+      const ids = (store.credentialBindings.xiaohongshuAccountIds || []).filter(id => id !== value.id);
+      if ($('#defaultCredential').checked && value.enabled) ids.push(value.id);
+      store.credentialBindings.xiaohongshuAccountIds = ids;
+      store.credentialBindings[key] = ids[0] || '';
+    } else if ($('#defaultCredential').checked && value.enabled) store.credentialBindings[key] = value.id;
     else if (store.credentialBindings[key] === value.id) store.credentialBindings[key] = '';
     await saveVault(existing ? '账号已更新。' : '账号已新增。');
     closeAccountDialog();

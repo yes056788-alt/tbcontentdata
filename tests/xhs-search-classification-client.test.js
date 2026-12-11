@@ -104,8 +104,8 @@ test('semantic candidates are privacy-minimized and collapse to one topic and on
       sentBody = JSON.parse(init.body);
       return Response.json({
         schema: 'xhsSearchSemanticBatchResponseV1', schemaVersion: 1,
-        requestId: sentBody.requestId, provider: 'openai',
-        model: 'gpt-5.4-mini-2026-03-17', classifierVersion: 'xhs-search-hybrid-v1',
+        requestId: sentBody.requestId, provider: 'qwen',
+        model: 'qwen3.7-plus-2026-05-26', classifierVersion: 'xhs-search-hybrid-v1',
         promptVersion: sentBody.promptVersion, taxonomyVersion: sentBody.taxonomyVersion,
         items: [{
           itemId: sentBody.items[0].itemId, status: 'classified',
@@ -132,7 +132,7 @@ test('semantic candidates are privacy-minimized and collapse to one topic and on
   ]);
   assert.equal(result.archive.status, 'complete');
   assert.equal(result.archive.entries.length, 1);
-  assert.equal(result.archive.engine.model, 'gpt-5.4-mini-2026-03-17');
+  assert.equal(result.archive.engine.model, 'qwen3.7-plus-2026-05-26');
   assert.deepEqual(result.archive.semanticRun, {
     candidateCount: 1,
     attemptedCount: 1,
@@ -185,25 +185,25 @@ test('multi-batch classification pins one credential version and stops when it c
       calls += 1;
       const body = JSON.parse(init.body);
       if (calls === 1) {
-        assert.equal(init.headers['X-OpenAI-Credential-Version'], undefined);
+        assert.equal(init.headers['X-Qwen-Credential-Version'], undefined);
         return Response.json({
           schema: 'xhsSearchSemanticBatchResponseV1', schemaVersion: 1,
-          requestId: body.requestId, provider: 'openai',
-          model: 'gpt-5.4-mini-2026-03-17', classifierVersion: 'xhs-search-hybrid-v1',
+          requestId: body.requestId, provider: 'qwen',
+          model: 'qwen3.7-plus-2026-05-26', classifierVersion: 'xhs-search-hybrid-v1',
           promptVersion: body.promptVersion, taxonomyVersion: body.taxonomyVersion,
           items: body.items.map((item) => ({
             itemId: item.itemId, status: 'classified', topicTagIds: ['core_category'],
             intentIds: ['category_exploration'], primaryIntentId: 'category_exploration',
             relevance: 'medium', confidenceScore: 0.82, rationale: '首批分类',
           })),
-        }, { headers: { 'X-OpenAI-Credential-Version': 'credentialVersionOne123' } });
+        }, { headers: { 'X-Qwen-Credential-Version': 'credentialVersionOne123' } });
       }
-      assert.equal(init.headers['X-OpenAI-Credential-Version'], 'credentialVersionOne123');
+      assert.equal(init.headers['X-Qwen-Credential-Version'], 'credentialVersionOne123');
       return Response.json({
         error: { code: 'MODEL_CREDENTIAL_CHANGED', message: 'credential changed' },
       }, {
         status: 409,
-        headers: { 'X-OpenAI-Credential-Version': 'credentialVersionTwo456' },
+        headers: { 'X-Qwen-Credential-Version': 'credentialVersionTwo456' },
       });
     },
   });
@@ -233,7 +233,7 @@ test('multi-batch classification stops if the first response omits its credentia
       const body = JSON.parse(init.body);
       return Response.json({
         schema: 'xhsSearchSemanticBatchResponseV1', schemaVersion: 1,
-        requestId: body.requestId, provider: 'openai', model: client.DEFAULT_MODEL,
+        requestId: body.requestId, provider: 'qwen', model: client.DEFAULT_MODEL,
         classifierVersion: 'xhs-search-hybrid-v1',
         promptVersion: body.promptVersion, taxonomyVersion: body.taxonomyVersion,
         items: body.items.map((item) => ({
@@ -270,7 +270,7 @@ test('custom industry name reaches the trusted semantic context', async () => {
       sentContext = body.context;
       return Response.json({
         schema: 'xhsSearchSemanticBatchResponseV1', schemaVersion: 1,
-        requestId: body.requestId, provider: 'openai', model: client.DEFAULT_MODEL,
+        requestId: body.requestId, provider: 'qwen', model: client.DEFAULT_MODEL,
         classifierVersion: 'xhs-search-hybrid-v1',
         promptVersion: body.promptVersion, taxonomyVersion: body.taxonomyVersion,
         items: body.items.map((item) => ({
@@ -289,7 +289,7 @@ test('custom industry name reaches the trusted semantic context', async () => {
   assert.equal(result.rows[0].classificationSource, 'hybrid');
 });
 
-test('semantic candidate budget bounds paid calls and leaves overflow on rules', async () => {
+test('semantic queue processes more than 300 candidates in bounded batches', async () => {
   const client = await clientPromise;
   const rows = Array.from({ length: 301 }, (_, index) => row(
     '预算保护关键词' + String(index).padStart(3, '0'),
@@ -309,7 +309,7 @@ test('semantic candidate budget bounds paid calls and leaves overflow on rules',
       assert.ok(body.items.length <= 30);
       return Response.json({
         schema: 'xhsSearchSemanticBatchResponseV1', schemaVersion: 1,
-        requestId: body.requestId, provider: 'openai', model: client.DEFAULT_MODEL,
+        requestId: body.requestId, provider: 'qwen', model: client.DEFAULT_MODEL,
         classifierVersion: 'xhs-search-hybrid-v1',
         promptVersion: body.promptVersion, taxonomyVersion: body.taxonomyVersion,
         items: body.items.map((item) => ({
@@ -317,17 +317,17 @@ test('semantic candidate budget bounds paid calls and leaves overflow on rules',
           intentIds: ['category_exploration'], primaryIntentId: 'category_exploration',
           relevance: 'medium', confidenceScore: 0.82, rationale: '预算内分类',
         })),
-      }, { headers: { 'X-OpenAI-Credential-Version': 'credentialBudgetVersion123' } });
+      }, { headers: { 'X-Qwen-Credential-Version': 'credentialBudgetVersion123' } });
     },
   });
 
-  assert.equal(calls, 10);
+  assert.equal(calls, 11);
   assert.equal(result.pendingCount, 301);
-  assert.equal(result.attemptedCount, 300);
-  assert.equal(result.deferredCount, 1);
-  assert.equal(result.classifiedCount, 300);
-  assert.equal(result.modelErrorCode, 'MODEL_CANDIDATE_BUDGET_REACHED');
-  assert.equal(result.archive.status, 'partial');
+  assert.equal(result.attemptedCount, 301);
+  assert.equal(result.deferredCount, 0);
+  assert.equal(result.classifiedCount, 301);
+  assert.equal(result.modelErrorCode, '');
+  assert.equal(result.archive.status, 'complete');
 });
 
 test('frozen archive entries avoid repeat model calls unless reclassification is forced', async () => {
@@ -379,8 +379,8 @@ test('an archived automatic result reapplies a new scoped manual override withou
       const body = JSON.parse(init.body);
       return Response.json({
         schema: 'xhsSearchSemanticBatchResponseV1', schemaVersion: 1,
-        requestId: body.requestId, provider: 'openai',
-        model: 'gpt-5.4-mini-2026-03-17', classifierVersion: 'xhs-search-hybrid-v1',
+        requestId: body.requestId, provider: 'qwen',
+        model: 'qwen3.7-plus-2026-05-26', classifierVersion: 'xhs-search-hybrid-v1',
         promptVersion: body.promptVersion, taxonomyVersion: body.taxonomyVersion,
         items: [{
           itemId: body.items[0].itemId, status: 'classified',

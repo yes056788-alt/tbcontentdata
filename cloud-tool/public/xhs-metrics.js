@@ -436,15 +436,25 @@
     }
   }
 
+  function stableDetailObject(value) {
+    if (Array.isArray(value)) return value.map(stableDetailObject);
+    if (!isObject(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [
+      key, stableDetailObject(value[key]),
+    ]));
+  }
+
   function createDetailChunk(runId, kind, index, items) {
-    return {
+    // Browser storage may reorder object keys. Canonicalize before hashing so
+    // restoring the same values does not invalidate every archived detail shard.
+    return stableDetailObject({
       schema: XHS_DETAIL_CHUNK_SCHEMA,
       schemaVersion: 1,
       runId: runId == null ? null : String(runId),
       index,
       kind,
       items,
-    };
+    });
   }
 
   function createXhsAnalysisArchiveBundle(input, options) {

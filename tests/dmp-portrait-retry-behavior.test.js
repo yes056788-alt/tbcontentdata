@@ -16,6 +16,7 @@ function createEnvironment(options) {
   const listeners = [];
   const writes = [];
   const buildCalls = new Map();
+  const inspectedNames = [];
   let context;
 
   const windowObject = {
@@ -122,11 +123,13 @@ function createEnvironment(options) {
     async reloadPlatformTab() {},
     async waitMilliseconds() {},
     async injectScripts() {},
-    async runDmpCrowdPresetAction() {
+    async runDmpCrowdPresetAction(_tabId, action, { names }) {
+      assert.equal(action, 'inspect');
+      inspectedNames.push(...names);
       return {
         ok: true,
         account: { nick: 'test' },
-        results: [
+        results: settings.crowds ?? [
           {
             name: '淘天内容人群资产',
             exists: true,
@@ -166,17 +169,33 @@ function createEnvironment(options) {
   });
 
   vm.runInContext(runnerSource + '\nglobalThis.testRun = runBusinessDefenseDmp;', context);
-  return { context, writes, buildCalls };
+  return { context, writes, buildCalls, inspectedNames };
+}
+
+async function verifyReportCollectionOrder() {
+  const names = ['淘天内容人群资产', '全店人群资产', '行业类目人群资产', '行业类目购买人群资产',
+    '店铺购买人群资产', '小红书内容人群资产', '小红书进店人群'];
+  const roles = ['tt', 'store', 'industryCategory', 'industryCategoryPurchase', 'storePurchase', 'xhs', 'xhsVisit'];
+  for (const [count, requireXiaohongshu, partial] of [[7, true, false], [5, false, false], [5, true, true], [3, false, true]]) {
+    const crowds = names.slice(0, count).map((name, index) => ({ name, exists: true, crowdId: roles[index], coverage: 100 }));
+    const env = createEnvironment({ crowds: crowds.reverse() });
+    const result = await env.context.testRun({ requireXiaohongshu });
+    assert.deepEqual(env.inspectedNames, names);
+    assert.deepEqual([...env.buildCalls.keys()], roles.slice(0, count));
+    assert.deepEqual(Array.from(result.snapshot.results, item => item.role), roles.slice(0, count));
+    assert.deepEqual([...result.snapshot.requestedRoles], roles);
+    assert.equal(result.partial, partial);
+  }
 }
 
 async function verifyTransientEmptyRowsRecover() {
-  const environment = createEnvironment(3);
+  const environment = createEnvironment(5);
   const result = await environment.context.testRun({ includeXiaohongshu: false });
   const tt = result.snapshot.results.find((item) => item.role === 'tt');
 
-  assert.equal(environment.buildCalls.get('tt-crowd'), 3);
+  assert.equal(environment.buildCalls.get('tt-crowd'), 5);
   assert.equal(environment.buildCalls.get('store-crowd'), 1);
-  assert.equal(tt.portraitAttempts, 3);
+  assert.equal(tt.portraitAttempts, 5);
   assert.ok(tt.charts.every((chart) => chart.rows.length > 0));
   assert.equal(result.partial, false, 'a recovered portrait should finish successfully');
 }
@@ -186,12 +205,12 @@ async function verifyPersistentEmptyRowsStayPartial() {
   const result = await environment.context.testRun({ includeXiaohongshu: false });
   const tt = result.snapshot.results.find((item) => item.role === 'tt');
 
-  assert.equal(environment.buildCalls.get('tt-crowd'), 3);
-  assert.equal(tt.portraitAttempts, 3);
+  assert.equal(environment.buildCalls.get('tt-crowd'), 5);
+  assert.equal(tt.portraitAttempts, 5);
   assert.ok(tt.charts.every((chart) => chart.rows.length === 0));
   assert.equal(result.ok, true, 'usable crowd size should remain available');
   assert.equal(result.partial, true, 'exhausted portrait retries must be marked partial');
-  assert.match(result.warnings.join('。'), /已尝试3次/);
+  assert.match(result.warnings.join('。'), /已尝试5次/);
   assert.equal(environment.writes.at(-1).dmpPortraitSnapshotV1.partial, true);
 }
 
@@ -220,6 +239,7 @@ async function verifyPendingCoverageStaysPartial() {
 }
 
 Promise.all([
+  verifyReportCollectionOrder(),
   verifyTransientEmptyRowsRecover(),
   verifyPersistentEmptyRowsStayPartial(),
   verifyComplementaryRetriesAreMerged(),

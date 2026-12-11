@@ -411,6 +411,7 @@
           timedOut: automaticDataContext.timedOut === true,
           capped: automaticDataContext.capped === true,
           failed: automaticDataContext.failed === true,
+          scanDiagnostics: automaticDataContext.scanDiagnostics || null,
           fallbackUsed: automaticDataContext.fallbackUsed === true,
           directLookupUsed: automaticDataContext.directLookupUsed === true,
           directLookupMatched: Number(automaticDataContext.directLookupMatched) || 0,
@@ -425,11 +426,11 @@
 
   function runAutomaticFullContentSync(requestId, targetVideoGroups) {
     return new Promise((resolve, reject) => {
-      // Covers page readiness, date-condition probing and the bounded 90-second scan.
+      // Covers workflow wait, page/date probing and the bounded four-minute scan.
       const timeout = window.setTimeout(() => {
         cleanup();
         reject(new Error('光合作品定向同步超时，请检查光合页面登录状态。'));
-      }, 6 * 60 * 1000);
+      }, 10 * 60 * 1000);
       let requestTimer = null;
       let started = false;
 

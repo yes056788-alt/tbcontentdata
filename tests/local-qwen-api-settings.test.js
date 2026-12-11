@@ -6,11 +6,11 @@ const test = require('node:test');
 
 const modulePromise = import('../web-tool/qwen-api-settings.mjs');
 
-const API_KEY = 'sk-test-browser-openai-key-that-must-never-leak';
+const API_KEY = 'sk-test-browser-qwen-key-that-must-never-leak';
 const ORIGIN = 'http://127.0.0.1:3400';
 
 function request(method, body, cookie, origin = ORIGIN) {
-  return new Request(ORIGIN + '/api/openai-settings', {
+  return new Request(ORIGIN + '/api/qwen-settings', {
     method,
     headers: {
       Origin: origin,
@@ -41,6 +41,7 @@ test('local tool saves only an encrypted HttpOnly API cookie and never returns t
     needsReentry: false,
   });
   const setCookie = String(saved.headers.get('set-cookie') || '');
+  assert.match(setCookie, /^tb_qwen_api_key=/);
   assert.match(setCookie, /HttpOnly/);
   assert.match(setCookie, /SameSite=Strict/);
   assert.match(setCookie, /Path=\/api/);
@@ -77,9 +78,9 @@ test('local tool saves only an encrypted HttpOnly API cookie and never returns t
 
 test('local cookie encryption key persists securely across server restarts', async (t) => {
   const { loadOrCreateLocalEncryptionKey, createLocalQwenApiSettings } = await modulePromise;
-  const directory = await mkdtemp(path.join(tmpdir(), 'tb-openai-settings-'));
+  const directory = await mkdtemp(path.join(tmpdir(), 'tb-qwen-settings-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const keyPath = path.join(directory, 'runtime', 'openai-cookie.key');
+  const keyPath = path.join(directory, 'runtime', 'qwen-cookie.key');
 
   const firstKey = await loadOrCreateLocalEncryptionKey(keyPath);
   const firstSettings = createLocalQwenApiSettings({ env: {}, encryptionKey: firstKey });
@@ -128,7 +129,7 @@ test('local API settings reject cross-origin, malformed and unknown-field writes
 test('local API settings report an environment fallback without exposing it', async () => {
   const { createLocalQwenApiSettings } = await modulePromise;
   const settings = createLocalQwenApiSettings({
-    env: { OPENAI_API_KEY: API_KEY },
+    env: { DASHSCOPE_API_KEY: API_KEY },
     encryptionKey: new Uint8Array(32).fill(3),
   });
   const response = await settings.handle(request('GET'));
@@ -144,10 +145,10 @@ test('local API settings report an environment fallback without exposing it', as
 test('an invalid browser cookie fails closed instead of consuming the environment key', async () => {
   const { createLocalQwenApiSettings } = await modulePromise;
   const settings = createLocalQwenApiSettings({
-    env: { OPENAI_API_KEY: API_KEY },
+    env: { DASHSCOPE_API_KEY: API_KEY },
     encryptionKey: new Uint8Array(32).fill(5),
   });
-  const invalidCookie = 'tb_openai_api_key=damaged-ciphertext';
+  const invalidCookie = 'tb_qwen_api_key=damaged-ciphertext';
   const resolution = await settings.resolveApiKey(request('GET', undefined, invalidCookie));
   assert.equal(resolution.state, 'invalid');
 
@@ -159,4 +160,16 @@ test('an invalid browser cookie fails closed instead of consuming the environmen
   });
   assert.equal(status.headers.get('set-cookie'), null,
     'invalid state must keep blocking subsequent batches until explicit PUT or DELETE');
+});
+
+test('local Qwen settings ignore an unrelated OpenAI environment credential', async () => {
+  const { createLocalQwenApiSettings } = await modulePromise;
+  const settings = createLocalQwenApiSettings({
+    env: { OPENAI_API_KEY: API_KEY }, encryptionKey: new Uint8Array(32).fill(6),
+  });
+  const response = await settings.handle(request('GET'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    configured: false, managedByTool: false, needsReentry: false,
+  });
 });

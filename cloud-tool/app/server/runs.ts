@@ -110,6 +110,34 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     Object.prototype.toString.call(value) === "[object Object]";
 }
 
+// Older DMP archives included a collection-result marker named resultSignature.
+// Drop only these obsolete markers on download; keep stored bytes/integrity and
+// the strict upload/credential policy unchanged.
+export function normalizeLegacyRunForDownload(value: unknown): unknown {
+  if (!isPlainRecord(value) || !isPlainRecord(value.snapshots)) return value;
+  const snapshots = value.snapshots;
+  const portrait = snapshots.dmpPortraitSnapshotV1;
+  const report = snapshots.taobaoContentDiagnosisReportV1;
+  const dmp = isPlainRecord(report) ? report.dmp : undefined;
+  const hasMarker = (item: unknown): item is Record<string, unknown> =>
+    isPlainRecord(item) && Object.prototype.hasOwnProperty.call(item, "resultSignature");
+  const portraitHasMarker = hasMarker(portrait);
+  const reportHasMarker = hasMarker(dmp);
+  if (!portraitHasMarker && !reportHasMarker) return value;
+  const normalized = { ...snapshots };
+  if (portraitHasMarker) {
+    const copy = { ...portrait };
+    delete copy.resultSignature;
+    normalized.dmpPortraitSnapshotV1 = copy;
+  }
+  if (reportHasMarker) {
+    const copy = { ...dmp };
+    delete copy.resultSignature;
+    normalized.taobaoContentDiagnosisReportV1 = { ...asRecord(report), dmp: copy };
+  }
+  return { ...value, snapshots: normalized };
+}
+
 function commentArchiveHasOnlyKeys(value: unknown, allowedKeys: Set<string>) {
   return isPlainRecord(value) && Object.keys(value).every((key) => allowedKeys.has(key));
 }

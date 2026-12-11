@@ -290,6 +290,20 @@ test('workbook account overview exports PGY task and overdue note counts', async
   assert.equal(overview.超期笔记数, 2);
 });
 
+test('workbook reuses archived effective classifications without exporting repair or configuration notes', async () => {
+  const snapshot = v3Snapshot();
+  snapshot.pgy.searchClassification = { entries: [{ normalizedKeyword: '虚构产品词', effective: {
+    entity: { label: '自有产品' }, topicTags: [{ label: '核心品类' }],
+    intents: [{ label: '品牌/产品查找' }], relevance: { label: '强相关' }, confidenceScore: 0.97,
+  } }] };
+  snapshot.quality = { decisionReady: true, issues: [{ message: '内部修复说明，不应导出' }] };
+  const sheets = await workbookFor(snapshot);
+  assert.equal(sheets.has('小红书质量说明'), false);
+  assert.equal(sheets.get('蒲公英搜索词分类').rows[0].实体分类, '自有产品');
+  assert.equal(sheets.get('蒲公英搜索词分类').rows[0].搜索词, '虚构产品词');
+  assert.doesNotMatch(JSON.stringify([...sheets]), /内部修复说明|API配置|semanticConfig/);
+});
+
 test('workbook calls Star orders tasks while preserving their archived identity', async () => {
   const sheets = await workbookFor(v3Snapshot());
   assert.equal(sheets.has('星河项目订单'), false);

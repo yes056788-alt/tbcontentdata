@@ -1056,3 +1056,22 @@ test('marks exact duplicate source rows and resulting count/cost mismatch as par
     issue.code === 'cooperation_cost_mismatch' || issue.code === 'platform_fee_mismatch'
   )));
 });
+
+test('does not treat distinct notes in one cooperation order as duplicate source rows', () => {
+  const first = normalizePgyNote({
+    noteId: 'fictional-note-order-001',
+    bizId: 'fictional-cooperation-shared',
+  });
+  const second = normalizePgyNote({
+    noteId: 'fictional-note-order-002',
+    bizId: 'fictional-cooperation-shared',
+  });
+  const reconciliation = reconcilePgyCollection({
+    summary: { cooperationCost: 0, platformFee: 0, expectedCount: 2 },
+    notes: [first, second],
+  });
+
+  assert.equal(first.sourceKey, second.sourceKey, 'the original order key remains cache compatible');
+  assert.equal(reconciliation.reconciled, true);
+  assert.equal(reconciliation.duplicateCount, 0);
+});

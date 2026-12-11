@@ -5,6 +5,8 @@ const test = require('node:test');
 
 const root = path.join(__dirname, '..');
 const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+globalThis.XhsSearchClassification = require('../xhs/search-classification');
+const clientPromise = import('../web-tool/search-classification-client.js').then(() => globalThis.XhsSearchClassificationClient);
 
 test('local and cloud report pages load the classification core before report code', () => {
   const html = read('web-tool/report-view.html');
@@ -21,48 +23,47 @@ test('local and cloud report pages load the classification core before report co
   assert.match(sync, /xhs-search-classification\.js/);
 });
 
-test('the product report uses deterministic industry rules without a model endpoint', () => {
-  const report = read('web-tool/report.js');
-  const task = read('web-tool/task.js');
-  const client = read('web-tool/search-classification-client.js');
-  assert.doesNotMatch(report, /\/api\/search-keyword-classifications/);
-  assert.match(task, /semantic:\s*\{ enabled: false \}/);
-  assert.match(client, /const enabled = semantic\.enabled === true/);
-  assert.match(client, /provider: enabled \? 'openai' : 'rules'/);
+test('report classification client defaults to rules without requiring model configuration', async () => {
+  const client = await clientPromise;
+  let called = false;
+  const result = await client.classifyRows({
+    rows: [{ keyword: '床垫', commercialCategory: '核心品类词', relevance: '强相关', intent: '品类探索', confidenceScore: 0.9 }],
+    profileId: 'home-furnishing-v1', scopeKey: 'store:wiring-rules',
+    storeClassification: { profileId: 'home-furnishing-v1', revision: 1 },
+    fetchImpl: async () => { called = true; throw new Error('no model configured'); },
+  });
+  assert.equal(called, false);
+  assert.equal(result.archive.engine.provider, 'rules');
+  assert.equal(result.rows[0].commercialCategory, '核心品类词');
 });
 
-test('the first archived report automatically classifies and persists search keywords', () => {
-  const report = read('web-tool/report.js');
-  const scheduleStart = report.indexOf('function scheduleXhsSearchClassification');
-  const scheduleEnd = report.indexOf('function xhsNoteSnapshotIdentity', scheduleStart);
-  assert.ok(scheduleStart >= 0 && scheduleEnd > scheduleStart);
-  const schedule = report.slice(scheduleStart, scheduleEnd);
-  assert.match(schedule, /if \(BUILDER_MODE\) return/);
-  assert.doesNotMatch(schedule, /BUILDER_MODE\s*\|\|\s*ARCHIVE_RUN_ID/);
-  assert.match(schedule, /existingSearchClassification/);
-  assert.doesNotMatch(schedule, /if \(ARCHIVE_RUN_ID && archivedClassificationReady\) return/);
-  assert.match(schedule, /archivedClassificationFinal/);
-  assert.match(schedule, /archivedRulesetReady/);
-  assert.match(schedule, /archivedEngine\.provider/);
-  assert.match(schedule, /existingSearchClassification\.semanticRun/);
-  assert.match(schedule, /forceSemanticRetry/);
-  assert.match(schedule, /runXhsSearchClassification\(forceSemanticRetry\)/);
-  assert.match(report, /requestBridge\('patchXhsSearchClassification'/);
+test('enabled report AI uses the shared Qwen endpoint and stores Qwen engine metadata', async () => {
+  const client = await clientPromise;
+  let requests = 0;
+  const result = await client.classifyRows({
+    rows: [{ keyword: '测试副作用', commercialCategory: '待确认', relevance: '待确认', intent: '意图不明确', confidenceScore: 0.2 }],
+    profileId: 'health-supplements-v1', scopeKey: 'store:wiring-ai', force: true,
+    storeClassification: { profileId: 'health-supplements-v1', revision: 1, semantic: { enabled: true } },
+    fetchImpl: async (url, init) => {
+      requests += 1;
+      assert.equal(url, '/api/search-keyword-classifications');
+      const body = JSON.parse(init.body);
+      return Response.json({
+        schema: 'xhsSearchSemanticBatchResponseV1', schemaVersion: 1,
+        requestId: body.requestId, provider: 'qwen', model: client.DEFAULT_MODEL,
+        classifierVersion: 'xhs-search-hybrid-v1', promptVersion: body.promptVersion,
+        taxonomyVersion: body.taxonomyVersion,
+        items: [{ itemId: body.items[0].itemId, status: 'classified',
+          topicTagIds: ['safety_adverse_effect'], intentIds: ['problem_solving'],
+          primaryIntentId: 'problem_solving', relevance: 'strong', confidenceScore: 0.9, rationale: '副作用问题' }],
+      }, { headers: { 'X-Qwen-Credential-Version': 'fixture-v1' } });
+    },
+  });
+  assert.equal(requests, 1);
+  assert.equal(result.archive.engine.provider, 'qwen');
+  assert.equal(result.archive.status, 'complete');
+  assert.equal(result.classifiedCount, 1);
 });
 
-test('legacy model archives are replaced by the Sheba-style deterministic ruleset', () => {
-  const report = read('web-tool/report.js');
-  const scheduleStart = report.indexOf('function scheduleXhsSearchClassification');
-  const scheduleEnd = report.indexOf('function xhsNoteSnapshotIdentity', scheduleStart);
-  const schedule = report.slice(scheduleStart, scheduleEnd);
-  assert.match(schedule, /archivedStatus === 'rules_only'/);
-  assert.match(schedule, /archivedNeedsReviewCount/);
-  assert.match(schedule, /archivedCandidateCount === 0 && archivedNeedsReviewCount === 0/);
-  assert.match(schedule, /archivedAttemptedCount > 0/);
-  assert.match(schedule, /!archivedErrorCode/);
-  assert.match(schedule, /Boolean\(ARCHIVE_RUN_ID && archivedClassificationReady\)/);
-  assert.match(report, /xhs-search-sheba-style-v3/);
-  assert.match(report, /行业规则分类完成/);
-  assert.match(report, /按当前规则重新分类/);
-  assert.doesNotMatch(report, /API Key 无效|OpenAI 尚未配置/);
-});
+// Archive-opening semantics and explicit reclassification permissions are covered
+// by VM behavior tests in xhs-report-classification-settings.test.js.

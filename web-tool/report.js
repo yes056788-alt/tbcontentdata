@@ -12,6 +12,7 @@
   const XHS_STATUS_KEY = 'xhsCollectionStatusV1';
   const XHS_ANALYSIS_KEY = 'xhsAnalysisSnapshotV1';
   const PROJECT_DIRECTORY_KEY = 'taobaoProjectDirectoryV1';
+  const RUN_INDEX_KEY = 'taobaoStoreRunIndexV1';
   const XHS_DETAIL_KEY_PREFIX = 'xhsAnalysisDetailChunkV1:';
   const STORAGE_KEYS = [STATUS_KEY, REPORT_KEY, WXT_KEY, XHS_STATUS_KEY, XHS_ANALYSIS_KEY];
   const SEARCH_PARAMS = new URLSearchParams(location.search);
@@ -41,6 +42,9 @@
   const DMP_CROWDS = [
     { role: 'tt', name: '淘天内容人群资产', color: '#0b67d1' },
     { role: 'store', name: '全店人群资产', color: '#e66a12' },
+    { role: 'industryCategory', name: '行业类目人群资产', color: '#6d5ce7' },
+    { role: 'industryCategoryPurchase', name: '行业类目购买人群资产', color: '#ae5bbd' },
+    { role: 'storePurchase', name: '店铺购买人群资产', color: '#2c9c6d' },
     { role: 'xhs', name: '小红书内容人群资产', color: '#07947d' },
     { role: 'xhsVisit', name: '小红书进店人群', color: '#d13c5a' },
   ];
@@ -197,6 +201,10 @@
   let bridgeVersion = '';
   let requestSequence = 0;
   let scheduledLoad = null;
+  let reportLoadPromise = null;
+  let reportReloadRequested = false;
+  let loadedReportSignature = null;
+  let reportLoadFailed = false;
   let transientNotice = '';
   let reportStatus = {};
   let reportData = null;
@@ -229,6 +237,7 @@
   let xhsStarSnapshotKey = '';
   let xhsPgyDateRange = { from: '', to: '' };
   let xhsPgySpuName = '';
+  let xhsSourceAccountFilters = { pgy: '', juguang: '' };
   let xhsPgyProjectName = '';
   let xhsPgySearchFilters = {
     commercialCategory: '', relevance: '', intent: '',
@@ -243,6 +252,9 @@
   let xhsClassificationErrorCode = '';
   let xhsClassificationArchiveSaveFailed = false;
   let xhsClassificationCorrectionKeyword = '';
+  let xhsClassificationPendingPatch = null;
+  let xhsClassificationSettingsSaving = false;
+  let xhsClassificationController = null;
   const pendingRequests = new Map();
   const expanded = {
     channel: new Set(),
@@ -343,14 +355,18 @@
     if (!message || message.channel !== CHANNEL) return;
     if (message.type === 'ready') {
       updateConnection(true, message.version || '', '', message.capabilities);
-      if (!BUILDER_MODE) scheduleLoad();
+      if (!BUILDER_MODE && loadedReportSignature === null) scheduleLoad();
       return;
     }
     if (message.type === 'storageChanged') {
       updateConnection(true, message.version || '', '', message.capabilities);
-      if (!BUILDER_MODE && (message.keys || []).some((key) => (
-        STORAGE_KEYS.includes(key) || key === PROJECT_DIRECTORY_KEY
-      ))) scheduleLoad();
+      const keys = Array.isArray(message.keys) ? message.keys : [];
+      // A saved report is independent of the collection currently running.
+      const relevantChange = ARCHIVE_RUN_ID
+        ? keys.some((key) => key === RUN_INDEX_KEY || key === PROJECT_DIRECTORY_KEY)
+        : keys.some((key) => STORAGE_KEYS.includes(key) ||
+          key === PROJECT_DIRECTORY_KEY || xhsDetailKeys(xhsAnalysis).includes(key));
+      if (!BUILDER_MODE && relevantChange) scheduleLoad();
       return;
     }
     if (message.type !== 'response' || !message.requestId) return;
@@ -374,7 +390,22 @@
     }, 160);
   }
 
-  async function loadReport() {
+  function loadReport() {
+    if (reportLoadPromise) {
+      reportReloadRequested = true;
+      return reportLoadPromise;
+    }
+    reportLoadPromise = readReport().finally(() => {
+      reportLoadPromise = null;
+      if (reportReloadRequested) {
+        reportReloadRequested = false;
+        scheduleLoad();
+      }
+    });
+    return reportLoadPromise;
+  }
+
+  async function readReport() {
     try {
       if (ARCHIVE_RUN_ID) {
         const [response, directoryStored] = await Promise.all([
@@ -405,9 +436,27 @@
         archiveRun = null;
       }
       if (reportStatus.running || reportStatus.finishedAt || reportStatus.error) transientNotice = '';
-      render();
-      scheduleXhsSearchClassification();
+      if (xhsClassificationController && xhsClassificationController.identity !==
+          xhsClassificationIdentity(xhsAnalysis, xhsObject(xhsAnalysis).pgy)) {
+        xhsClassificationController.controller.abort();
+      }
+      // Index timestamps and unrelated store edits must not rebuild the report DOM.
+      // Keep the fresh directory/run for editing and exports even when the visible
+      // report inputs have not changed.
+      const signature = JSON.stringify([
+        reportStatus, reportData, wxtReport, xhsStatus, xhsAnalysis,
+        currentXhsStoreClassification(xhsAnalysis),
+      ]);
+      if (signature !== loadedReportSignature) {
+        render();
+        loadedReportSignature = signature;
+        scheduleXhsSearchClassification();
+      } else if (reportLoadFailed) {
+        renderNotice();
+      }
+      reportLoadFailed = false;
     } catch (error) {
+      reportLoadFailed = true;
       updateConnection(false, '', error.message);
       document.getElementById('reportNotice').textContent = error.message;
     }
@@ -1022,7 +1071,15 @@
     });
   }
 
+  function dmpPackageName(result, fallback) {
+    const crowd = result?.crowd;
+    const matched = crowd?.crowdId && reportData?.dmp?.ensureResults?.find(item =>
+      item?.crowdId != null && String(item.crowdId) === String(crowd.crowdId));
+    return matched?.actualName || crowd?.crowdName || fallback;
+  }
+
   function renderDmpTag(kind, title) {
+    const byRole = dmpResultsByRole();
     const options = buildDmpTagModel(kind);
     const maxRate = Math.max(1, ...options.flatMap((option) => (
       DMP_CROWDS.map((definition) => {
@@ -1042,11 +1099,21 @@
             escapeHtml(formatDmpRate(row.rate)) + '</strong><span>人数 ' + escapeHtml(formatDmpCount(row.optionNum)) +
             ' · TGI ' + escapeHtml(row.tgi || '—') + '</span></div></td>';
         }).join('') + '</tr>').join('')
-      : '<tr><td colspan="5" class="dmp-empty-row">该画像标签暂未返回分层数据</td></tr>';
+      : '<tr><td colspan="' + (DMP_CROWDS.length + 1) + '" class="dmp-empty-row">该画像标签暂未返回分层数据</td></tr>';
     return '<section class="dmp-tag-section"><div class="dmp-tag-heading"><div><span>PORTRAIT TAG</span><h3>' +
-      escapeHtml(title) + '</h3></div><b>四个人群对比</b></div><div class="dmp-table-wrap"><table class="dmp-table"><thead><tr><th>选项</th>' +
+      escapeHtml(title) + '</h3></div><b>' + DMP_CROWDS.length + '个人群对比</b></div><div class="dmp-table-wrap"><table class="dmp-table"><thead><tr><th>选项</th>' +
       DMP_CROWDS.map((definition) => '<th><i class="dmp-crowd-dot" style="background:' + definition.color + '"></i>' +
-        escapeHtml(definition.name) + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table></div></section>';
+        escapeHtml(dmpPackageName(byRole.get(definition.role), definition.name)) + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table></div></section>';
+  }
+
+  function dmpMissingCrowdMessage(role) {
+    const snapshot = reportData.dmp;
+    if (Array.isArray(snapshot.requestedRoles)) {
+      if (!snapshot.requestedRoles.includes(role)) return '本次未采集此人群';
+    } else if (['industryCategory', 'industryCategoryPurchase', 'storePurchase'].includes(role)) {
+      return '旧记录未采集此人群，请重新取数';
+    }
+    return '未找到对应人群包';
   }
 
   function dmpWarnings() {
@@ -1056,7 +1123,7 @@
     DMP_CROWDS.forEach((definition) => {
       const result = byRole.get(definition.role);
       if (!result) {
-        warnings.push('未找到人群包：' + definition.name);
+        warnings.push(definition.name + '：' + dmpMissingCrowdMessage(definition.role));
         return;
       }
       if (result.error) warnings.push(definition.name + '：' + result.error);
@@ -1065,6 +1132,112 @@
       });
     });
     return Array.from(new Set(warnings.filter(Boolean)));
+  }
+
+  function renderDmpAssetDiagnosis(byRole) {
+    const groups = [
+      ['industryCategory', '行业浏览人群资产'], ['industryCategoryPurchase', '行业购买人群资产'],
+      ['store', '全店浏览人群资产'], ['storePurchase', '店铺购买人群资产'], ['tt', '店铺内容人群资产'],
+    ].map(([role, fallback]) => [role, dmpPackageName(byRole.get(role), fallback)]);
+    const windowNote = groups.some(([, name]) => /15\s*[日天]/.test(String(name).normalize('NFKC')))
+      ? '<p>本次含 15 日人群包。各项按所列人群包的周期计算，跨周期比值仅供参考。</p>' : '';
+    function coverage(role) {
+      const raw = byRole.get(role)?.crowd?.coverage;
+      const match = String(raw ?? '').trim().replace(/[,，\s]/g, '').match(/^(\d+(?:\.\d+)?)(万|亿)?(?:人|个)?$/);
+      if (!match) return null;
+      const value = Number(match[1]) * (match[2] === '亿' ? 1e8 : match[2] === '万' ? 1e4 : 1);
+      return Number.isFinite(value) ? value : null;
+    }
+    const ratio = (a, b) => a != null && b > 0 ? a / b : null;
+    const percent = value => value == null ? '—' : formatDmpRate(value * 100);
+    const scoreText = value => value == null ? '—' : value.toFixed(2);
+    const counts = groups.map(([role]) => coverage(role));
+    const [industry, industryBuy, store, storeBuy, content] = counts;
+    const browsePen = ratio(store, industry);
+    const buyPen = ratio(storeBuy, industryBuy);
+    const gap = ratio(browsePen, buyPen);
+    const styles = `<style>
+      .dmp-report-body .dmp-legend-item strong,.dmp-report-body th,.dmp-report-body .dmp-node{white-space:normal;overflow-wrap:anywhere}
+      .dmp-diagnosis{--ink:#182230;--accent:#23569a;--line:#d7e1ed;--tint:#eef4fc;display:grid;gap:16px;margin:0 0 18px;color:var(--ink);font:14px/1.5 system-ui,sans-serif}
+      .dmp-diagnosis *{box-sizing:border-box}.dmp-sheet{min-width:0;background:#fff;border:1px solid var(--line);border-radius:14px;padding:clamp(12px,2vw,24px)}
+      .dmp-sheet h3,.dmp-sheet h4,.dmp-sheet p{margin:0}.dmp-sheet h3{font-size:19px}.dmp-sheet h4{font-size:15px}
+      .dmp-asset-layout,.dmp-quality-layout{display:grid;grid-template-columns:minmax(0,2.5fr) minmax(190px,1fr);gap:18px;margin-top:16px}
+      .dmp-flow{display:grid;grid-template-columns:minmax(0,1fr) minmax(84px,.65fr) minmax(0,1fr);gap:6px;align-items:center;text-align:center}
+      .dmp-node,.dmp-channel,.dmp-formula{border:1px solid var(--line);border-radius:9px;padding:12px;background:#fff}
+      .dmp-node{background:var(--tint)}.dmp-node strong,.dmp-channel strong{display:block;font-size:clamp(16px,1.65vw,26px);font-variant-numeric:tabular-nums;color:var(--accent)}
+      .dmp-link{font-size:12px;color:#344d6d}.dmp-link b,.dmp-gap b{display:block}.dmp-arrow{display:block;color:var(--accent);font-size:18px;line-height:1}
+      .dmp-gap{background:var(--accent);color:white;border-radius:8px;padding:7px 4px;font-size:12px}
+      .dmp-channel,.dmp-formula{display:grid;align-content:center;gap:9px;text-align:center}.dmp-content-channel{background:var(--accent);color:white;padding:9px;border-radius:5px}.dmp-content-channel strong{color:white}
+      .dmp-channel-line{display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:5px}.dmp-channel-line small{color:#526478}
+      .dmp-quality-scroll{min-width:0;overflow-x:auto}.dmp-quality-table{width:100%;min-width:540px;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+      .dmp-quality-table :is(th,td){border:1px solid var(--line);padding:7px 6px;text-align:center;white-space:normal}.dmp-quality-table thead th,.dmp-quality-table tfoot{background:var(--tint)}
+      .dmp-quality-table :is(th,td):nth-child(3),.dmp-quality-table :is(th,td):nth-child(5){border-left:2px solid #849cbb}
+      .dmp-quality-table .dmp-rate{display:block;border-left:2px solid var(--series);text-align:left;padding-left:5px;background:linear-gradient(90deg,color-mix(in srgb,var(--series) 20%,white) var(--share),transparent var(--share))}
+      .dmp-quality-table tfoot{font-weight:700;color:var(--accent)}.dmp-formula b{font-size:20px;color:var(--accent)}.dmp-formula span{display:block}
+      .dmp-sheet .dmp-takeaway{margin-top:14px;padding:9px 12px;background:var(--tint);border-left:3px solid var(--accent);font-weight:600}
+      .dmp-age-card{min-width:0}.dmp-age-card .dmp-tag-section{margin:0;border-radius:14px;overflow:hidden}.dmp-age-card .dmp-tag-heading{background:var(--tint)}
+      .dmp-age-card .dmp-table{min-width:800px}.dmp-age-card .dmp-table :is(td,th):first-child{width:82px}.dmp-age-card .dmp-cell-content{align-items:flex-start;flex-direction:column;gap:2px}
+      @media print{.dmp-age-card .dmp-table{min-width:0}.dmp-age-card .dmp-table-wrap{overflow:visible}}
+      @media(max-width:850px){.dmp-asset-layout,.dmp-quality-layout{grid-template-columns:minmax(0,1fr)}}
+      @media(max-width:500px){.dmp-flow{grid-template-columns:minmax(0,1fr) 75px minmax(0,1fr);font-size:12px;gap:4px}.dmp-node{padding:8px 2px}.dmp-node strong{font-size:15px}}
+      @media print{.dmp-sheet{break-inside:avoid}.dmp-quality-table{min-width:0}.dmp-quality-scroll{overflow:visible}.dmp-asset-layout,.dmp-quality-layout{grid-template-columns:minmax(0,2.5fr) minmax(130px,1fr)}}
+    </style>`;
+    const node = (label, count) => '<div class="dmp-node">' + escapeHtml(label) + '<strong>' +
+      (count == null ? '—' : formatDmpCount(count)) + '</strong></div>';
+    const link = (label, value, arrow) => '<div class="dmp-link">' + label + '<b>' + percent(value) +
+      '</b><span class="dmp-arrow" aria-hidden="true">' + arrow + '</span></div>';
+    const contentCount = content == null ? '—' : formatDmpCount(content);
+    const contentShare = percent(ratio(content, store));
+    const storeConversion = percent(ratio(storeBuy, store));
+    const assets = '<section class="dmp-sheet"><h3>行业与店铺人群资产渗透</h3><div class="dmp-asset-layout"><div class="dmp-flow">' +
+      node(groups[0][1], industry) + link('浏览人群渗透率', browsePen, '→') + node(groups[2][1], store) +
+      link('行业购买转化率', ratio(industryBuy, industry), '↓') + '<div class="dmp-gap">浏览／购买渗透差距<b>' +
+      (gap == null ? '—' : scoreText(gap) + ' 倍') + '</b></div>' + link('店铺支付转化率', ratio(storeBuy, store), '↓') +
+      node(groups[1][1], industryBuy) + link('购买人群渗透率', buyPen, '→') + node(groups[3][1], storeBuy) +
+      '</div><aside class="dmp-channel"><h4>店铺人群资产的渠道构成</h4><div class="dmp-content-channel">' + escapeHtml(groups[4][1]) + '<strong>' +
+      contentCount + '</strong>淘天内容口径 · 占全店浏览 ' + contentShare + '</div>' +
+      '<div class="dmp-channel-line">货架<small>未单独采集</small></div><div class="dmp-channel-line">直播<small>未单独采集</small></div></aside></div>' +
+      '<p class="dmp-takeaway">本期诊断　内容人群 ' + contentCount + '　｜　占全店浏览 ' + contentShare + '　｜　店铺支付转化 ' + storeConversion + '</p>' + windowNote + '</section>';
+    const levels = ['L5', 'L4', 'L3', 'L2', 'L1', 'unknown'];
+    const profiles = groups.map(([role]) => {
+      const rates = new Map();
+      const chart = dmpChartFor(byRole.get(role), 'consumer');
+      for (const row of chart?.rows || []) {
+        const labels = [row?.optionName, row?.optionValue].map(label => String(label ?? '').normalize('NFKC').trim());
+        const level = labels.map(label => {
+          const match = label.match(/L\s*([1-5])(?!\d)/i);
+          if (match) return 'L' + match[1];
+          return /unknown|未知|不详|未识别/i.test(label) ? 'unknown' : null;
+        }).find(Boolean);
+        if (!level) continue;
+        const rate = row.rate == null || !String(row.rate).trim() ? null : dmpRate(row.rate);
+        rates.set(level, rates.has(level) || rate == null || rate < 0 || rate > 100 ? null : rate);
+      }
+      const sum = (a, b) => rates.get(a) != null && rates.get(b) != null ? rates.get(a) + rates.get(b) : null;
+      return { rates, score: ratio(sum('L4', 'L5'), sum('L1', 'L2')) };
+    });
+    const industryScore = profiles[1].score;
+    const storeScore = profiles[3].score;
+    let comparison = '行业购买与店铺购买的质量分数据不足。';
+    if (industryScore != null && storeScore != null) {
+      const direction = scoreText(storeScore) === scoreText(industryScore) ? '持平' : storeScore > industryScore ? '较高' : '较低';
+      comparison = '行业购买 ' + scoreText(industryScore) + '，店铺购买 ' + scoreText(storeScore) +
+        '；按显示精度，店铺购买人群质量分' + direction + '。';
+    }
+    const colors = new Map(DMP_CROWDS.map(({ role, color }) => [role, color]));
+    const headers = groups.map(([role, name]) => '<th scope="col" style="border-top:3px solid ' + colors.get(role) + '">' + escapeHtml(name) + '</th>').join('');
+    const shareRows = levels.map(level => '<tr><th scope="row">' + level + '</th>' + profiles.map(({ rates }, index) => {
+      const rate = rates.get(level);
+      return '<td>' + (rate == null ? '—' : '<span class="dmp-rate" style="--series:' + colors.get(groups[index][0]) + ';--share:' + rate + '%">' + formatDmpRate(rate) + '</span>') + '</td>';
+    }).join('') + '</tr>').join('');
+    const scores = profiles.map(({ score }) => '<td>' + scoreText(score) + '</td>').join('');
+    return styles + '<div class="dmp-diagnosis">' + assets +
+      '<section class="dmp-sheet"><h3>五类人群资产购买力层级对比（占比）</h3><div class="dmp-quality-layout">' +
+      '<div class="dmp-quality-scroll"><table class="dmp-quality-table"><thead><tr><th scope="col">购买力层级</th>' + headers +
+      '</tr></thead><tbody>' + shareRows + '</tbody><tfoot><tr><th scope="row">质量分 L45/L12</th>' + scores + '</tr></tfoot></table></div>' +
+      '<aside class="dmp-formula"><h4>质量分计算逻辑</h4><b>L45 ÷ L12</b><span>L45 = L4 + L5 人群占比</span>' +
+      '<span>L12 = L1 + L2 人群占比</span><span>分值越高，高购买力人群的相对占比越高。</span></aside></div>' +
+      '<p class="dmp-takeaway">' + comparison + '</p></section></div>';
   }
 
   function buildDmpMarkup() {
@@ -1076,16 +1249,17 @@
         escapeHtml(warnings.join('；')) + '</span></div>'
       : '';
     return '<div class="dmp-report-body"><section class="dmp-crowd-summary"><div class="dmp-summary-heading"><div><span>DMP CROWD</span>' +
-      '<h3>诊断人群</h3></div><b>' + byRole.size + '/4 已读取</b></div><div class="dmp-legend">' +
+      '<h3>诊断人群</h3></div><b>' + byRole.size + '/' + DMP_CROWDS.length + ' 已读取</b></div><div class="dmp-legend">' +
       DMP_CROWDS.map((definition) => {
         const result = byRole.get(definition.role);
         const crowd = result && result.crowd || {};
         return '<div class="dmp-legend-item' + (result ? '' : ' missing') + '"><i style="background:' + definition.color + '"></i>' +
-          '<div><strong>' + escapeHtml(crowd.crowdName || definition.name) + '</strong><span>' +
-          (result ? 'ID ' + escapeHtml(crowd.crowdId || '—') : '未找到对应人群包') + '</span></div><b>' +
+          '<div><strong>' + escapeHtml(dmpPackageName(result, definition.name)) + '</strong><span>' +
+          (result ? 'ID ' + escapeHtml(crowd.crowdId || '—') : dmpMissingCrowdMessage(definition.role)) + '</span></div><b>' +
           escapeHtml(result ? formatDmpCount(crowd.coverage) : '—') + '</b></div>';
-      }).join('') + '</div></section>' + warningMarkup + renderDmpTag('age', '年龄') +
-      renderDmpTag('consumer', '消费能力等级') + '</div>';
+      }).join('') + '</div></section>' + warningMarkup + renderDmpAssetDiagnosis(byRole) +
+      renderDmpTag('consumer', '消费能力等级') + '<div class="dmp-diagnosis"><div class="dmp-age-card">' +
+      renderDmpTag('age', '年龄分布 · 七类人群对比') + '</div></div></div>';
   }
 
   function renderDmp() {
@@ -1097,7 +1271,7 @@
       return;
     }
     const count = dmpResultsByRole().size;
-    document.getElementById('dmpContext').textContent = '达摩盘 · 已读取 ' + count + '/4 个人群 · 年龄与消费能力等级';
+    document.getElementById('dmpContext').textContent = '达摩盘 · 已读取 ' + count + '/' + DMP_CROWDS.length + ' 个人群 · 年龄与消费能力等级';
     target.innerHTML = buildDmpMarkup();
   }
 
@@ -1224,6 +1398,11 @@
     return xhsFirstValue(...Array.prototype.slice.call(arguments, 2));
   }
 
+  function xhsFormatRoi(value, status) {
+    if (value === null && status === 'not_applicable') return '不适用';
+    return formatDecimal(value, 2);
+  }
+
   function normalizedXhsPgyDateRange(value) {
     const source = xhsObject(value);
     return {
@@ -1245,12 +1424,117 @@
   }
 
   function currentXhsStoreClassification(analysis) {
+    const pgy = xhsObject(analysis && analysis.pgy);
+    if (pgy.classificationConfig) return xhsObject(pgy.classificationConfig);
+    if (xhsObject(pgy.searchClassification).configuration) {
+      return xhsObject(pgy.searchClassification.configuration);
+    }
     const store = currentXhsStore(analysis);
     return xhsObject(store && store.classification);
   }
 
+  function filterXhsSourceAccounts(rows, platform) {
+    const id = xhsSourceAccountFilters[platform];
+    return xhsArray(rows).filter(row => !id || xhsArray(row.sourceAccountIds).includes(id));
+  }
+
+  function buildXhsSourceAccountFilter(analysis, platform) {
+    const accounts = xhsArray(analysis.sourceAccounts);
+    if (!accounts.length) return '';
+    return '<label class="xhs-control-grid">小红书登录账号<select data-xhs-source-account="' + platform + '">' +
+      '<option value="">品牌汇总（去重）</option>' + accounts.map(account => '<option value="' + escapeHtml(account.id) + '"' +
+        (xhsSourceAccountFilters[platform] === account.id ? ' selected' : '') + '>' + escapeHtml(account.label || account.id) +
+        (['complete', 'verified_no_spend'].includes(xhsObject(xhsObject(account.platforms)[platform]).status) ? '' : '（部分/未完成）') + '</option>').join('') +
+      '</select></label>';
+  }
+
+  function canEditXhsClassification() {
+    if (BUILDER_MODE) return false;
+    const sync = window.TaobaoCloudSync;
+    if (!sync || typeof sync.getState !== 'function') return location.protocol === 'http:' &&
+      ['localhost', '127.0.0.1'].includes(location.hostname);
+    const state = sync.getState();
+    return Boolean(state && state.permissions && state.permissions.canWriteDirectory === true &&
+      state.permissions.canWriteRuns === true);
+  }
+
+  function buildXhsClassificationSettingsMarkup(analysis) {
+    const config = currentXhsStoreClassification(analysis);
+    const disabled = !canEditXhsClassification() || xhsClassificationRunning || xhsClassificationSettingsSaving
+      ? ' disabled' : '';
+    const profiles = [['auto', '自动 / 通用'], ['sheba-cat-food-v1', '宠物食品'],
+      ['home-furnishing-v1', '家居'], ['health-supplements-v1', '健康营养'],
+      ['cross-industry-generic-v1', '跨行业通用']];
+    const field = (key, label, value, multiline) => '<label style="display:grid;gap:6px"><span>' + label + '</span>' +
+      (multiline ? '<textarea rows="3" data-xhs-classification-field="' + key + '"' + disabled + '>' +
+        escapeHtml(value) + '</textarea>' : '<input data-xhs-classification-field="' + key + '" value="' +
+        escapeHtml(value) + '"' + disabled + '>') + '</label>';
+    return '<details data-xhs-classification-settings class="xhs-report-toolbar"><summary>搜索词分类设置</summary>' +
+      '<p>设置仅更新当前报告及本店默认；保存设置不会替换已有分类。</p>' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">' +
+      '<label>行业模板 <select data-xhs-classification-field="profileId"' + disabled + '>' + profiles.map(([id, label]) =>
+        '<option value="' + id + '"' + (id === (config.profileId || 'auto') ? ' selected' : '') + '>' + label + '</option>').join('') + '</select></label>' +
+      field('customIndustry', '自定义行业', config.customIndustry || '', false) +
+      field('ownBrandTerms', '自有品牌词（每行一个）', xhsArray(config.ownBrandTerms).join('\n'), true) +
+      field('ownProductTerms', '自有产品词（每行一个）', xhsArray(config.ownProductTerms).join('\n'), true) +
+      field('competitorTerms', '竞品词（每行一个）', xhsArray(config.competitorTerms).join('\n'), true) + '</div>' +
+      '<label><input type="checkbox" data-xhs-classification-field="semanticEnabled"' +
+      (xhsObject(config.semantic).enabled === true ? ' checked' : '') + disabled + '>启用 AI 补充分类（千问）</label>' +
+      '<p><button type="button" data-xhs-classification-save' + disabled + '>保存设置</button> ' +
+      '<button type="button" data-xhs-classification-save-run' + disabled + '>保存并重新分类</button></p>' +
+      '<details><summary>千问密钥</summary><p>密钥仅通过受保护接口保存，不进入报告。</p>' +
+      '<input type="password" autocomplete="new-password" data-xhs-qwen-key aria-label="千问 API 密钥"' + disabled + '>' +
+      '<button type="button" data-xhs-qwen-save' + disabled + '>保存密钥</button> ' +
+      '<button type="button" data-xhs-qwen-delete' + disabled + '>清除密钥</button></details>' +
+      '<p role="status" data-xhs-settings-message></p></details>';
+  }
+
+  async function persistXhsClassificationConfiguration(configuration, analysis) {
+    if (!canEditXhsClassification()) throw new Error('当前用户没有修改报告的权限。');
+    const store = currentXhsStore(analysis);
+    if (!store) throw new Error('未找到此报告所属店铺，请先同步店铺目录。');
+    const runId = analysis.runId;
+    const storeId = analysis.storeId;
+    await requestBridge('patchXhsSearchClassification', {
+      runId: ARCHIVE_RUN_ID, analysisRunId: String(analysis.runId || ''), storeId: String(analysis.storeId || ''),
+      configuration, expectedConfigRevision: Number(currentXhsStoreClassification(analysis).revision) || 0,
+    }, 45000);
+    if (runId !== xhsAnalysis.runId || storeId !== xhsAnalysis.storeId) {
+      throw new Error('报告已更新，请重新打开分类设置。');
+    }
+    xhsAnalysis.pgy.classificationConfig = configuration;
+    store.classification = configuration;
+    xhsClassificationPendingPatch = null;
+  }
+
+  async function saveXhsClassificationSettings(panel, reclassify) {
+    if (xhsClassificationRunning || xhsClassificationSettingsSaving) return;
+    const analysis = xhsObject(xhsAnalysis);
+    const old = currentXhsStoreClassification(analysis);
+    const value = key => panel.querySelector('[data-xhs-classification-field="' + key + '"]').value.trim();
+    const terms = key => [...new Set(value(key).split(/[\n,，;；]/u).map(s => s.trim()).filter(Boolean))];
+    const configuration = {
+      schema: 1, profileId: value('profileId'), customIndustry: value('customIndustry'),
+      ownBrandTerms: terms('ownBrandTerms'), ownProductTerms: terms('ownProductTerms'), competitorTerms: terms('competitorTerms'),
+      semantic: { enabled: panel.querySelector('[data-xhs-classification-field="semanticEnabled"]').checked },
+      manualOverrides: xhsArray(old.manualOverrides), revision: (Number(old.revision) || 0) + 1, updatedAt: Date.now(),
+    };
+    if (configuration.customIndustry.length > 120 || ['ownBrandTerms', 'ownProductTerms', 'competitorTerms'].some(key =>
+      configuration[key].length > 200 || configuration[key].some(term => term.length > 64))) {
+      throw new Error('自定义行业最多 120 字；每类最多 200 词，每词最多 64 字。');
+    }
+    xhsClassificationSettingsSaving = true;
+    try { await persistXhsClassificationConfiguration(configuration, analysis); }
+    finally { xhsClassificationSettingsSaving = false; }
+    renderXhs();
+    if (reclassify) await runXhsSearchClassification(true);
+  }
+
   function xhsPgyClassificationOptions(analysis, archivedPgy) {
-    const storeClassification = currentXhsStoreClassification(analysis);
+    const archive = xhsObject(archivedPgy && archivedPgy.searchClassification);
+    // Rendering uses the configuration that produced the result, not newly saved defaults.
+    const storeClassification = archive.configuration ? xhsObject(archive.configuration) :
+      xhsArray(archive.entries).length ? {} : currentXhsStoreClassification(analysis);
     const configuredProfile = String(storeClassification.profileId || '');
     const archivedProfile = String(archivedPgy && archivedPgy.searchKeywordProfile &&
       archivedPgy.searchKeywordProfile.id || '');
@@ -1258,7 +1542,9 @@
       'sheba-cat-food-v1', 'home-furnishing-v1', 'health-supplements-v1',
       'cross-industry-generic-v1',
     ];
-    const profileId = supportedProfiles.includes(configuredProfile)
+    const frozenAssistantReview = xhsObject(xhsObject(archivedPgy).searchClassification).engine;
+    const profileId = xhsObject(frozenAssistantReview).provider === 'assistant' && supportedProfiles.includes(archivedProfile)
+      ? archivedProfile : supportedProfiles.includes(configuredProfile)
       ? configuredProfile
       : archivedProfile;
     const hasStoreConfiguration = Boolean(
@@ -1299,6 +1585,7 @@
     const identity = xhsPgySnapshotIdentity(analysis, pgy);
     if (identity !== xhsPgySnapshotKey) {
       xhsPgySnapshotKey = identity;
+      xhsSourceAccountFilters = { pgy: '', juguang: '' };
       xhsPgyDateRange = normalizedXhsPgyDateRange(
         xhsHasOwn(pgy, 'defaultDateRange') ? pgy.defaultDateRange : analysis.dateRange
       );
@@ -1325,7 +1612,7 @@
     if (factsAvailable && modelAvailable) {
       try {
         const input = {
-          facts: archivedPgy.facts,
+          facts: filterXhsSourceAccounts(archivedPgy.facts, 'pgy'),
           dateRange,
           spuName: xhsPgySpuName,
           asOf: currentShanghaiDate(),
@@ -1446,6 +1733,7 @@
   }
 
   async function saveXhsKeywordCorrection(form) {
+    if (!canEditXhsClassification()) throw new Error('当前用户没有修改报告的权限。');
     const analysis = xhsObject(xhsAnalysis);
     const store = currentXhsStore(analysis);
     if (!store) throw new Error('未找到当前店铺，无法保存人工分类。');
@@ -1466,7 +1754,7 @@
     const reasonControl = form.elements.namedItem('reason');
     const reason = String(reasonControl && reasonControl.value || '').trim().slice(0, 160);
     const now = Date.now();
-    const oldClassification = xhsObject(store.classification);
+    const oldClassification = currentXhsStoreClassification(analysis);
     const oldOverrides = xhsArray(oldClassification.manualOverrides);
     const manualOverride = {
       id: 'manual:' + xhsDetailHash(scopeKey + '|' + normalizedKeyword),
@@ -1495,7 +1783,7 @@
       ownBrandTerms: xhsArray(oldClassification.ownBrandTerms).slice(0, 200),
       ownProductTerms: xhsArray(oldClassification.ownProductTerms).slice(0, 200),
       competitorTerms: xhsArray(oldClassification.competitorTerms).slice(0, 200),
-      semantic: { enabled: false },
+      semantic: { enabled: xhsObject(oldClassification.semantic).enabled === true },
       manualOverrides,
       revision: Math.min(2147483647, Math.max(0, Number(oldClassification.revision) || 0) + 1),
       updatedAt: now,
@@ -1511,7 +1799,7 @@
       stores,
       updatedAt: now,
     };
-    await requestBridge('setProjectDirectory', { directory: nextDirectory }, 45000);
+    await persistXhsClassificationConfiguration(classification, analysis);
     projectDirectory = nextDirectory;
     xhsClassificationAttemptKey = '';
     closeXhsKeywordCorrection();
@@ -1519,7 +1807,8 @@
     await runXhsSearchClassification(true);
   }
 
-  async function runXhsSearchClassification(force) {
+  async function runXhsSearchClassification(force, retryUnfinished) {
+    if (!canEditXhsClassification()) return;
     if (xhsClassificationRunning) {
       xhsClassificationRerunRequested = true;
       xhsClassificationRerunForce = xhsClassificationRerunForce || Boolean(force);
@@ -1535,6 +1824,11 @@
         typeof client.classifyRows !== 'function') return;
     const classificationOptions = xhsPgyClassificationOptions(analysis, pgy);
     const existingArchive = xhsObject(pgy.searchClassification);
+    const identity = xhsClassificationIdentity(analysis, pgy);
+    const stillCurrent = () => identity === xhsClassificationIdentity(xhsAnalysis, xhsObject(xhsAnalysis).pgy);
+    const configuration = structuredClone(currentXhsStoreClassification(analysis));
+    const controller = new AbortController();
+    xhsClassificationController = { controller, identity };
     xhsClassificationRunning = true;
     xhsClassificationErrorCode = '';
     xhsClassificationArchiveSaveFailed = false;
@@ -1542,6 +1836,11 @@
     try {
       const rules = model.aggregatePgySearchKeywords(facts, {
         ...classificationOptions,
+        profileId: configuration.profileId === 'auto' ? '' : configuration.profileId,
+        ownBrandTerms: configuration.ownBrandTerms,
+        ownProductTerms: configuration.ownProductTerms,
+        competitorTerms: configuration.competitorTerms,
+        factsConfigured: Boolean(configuration.profileId),
         classificationArchive: {},
       });
       const storeClassification = currentXhsStoreClassification(analysis);
@@ -1551,11 +1850,36 @@
         profileId: String(rules.profile && rules.profile.id ||
           classificationOptions.profileId || 'cross-industry-generic-v1'),
         scopeKey: classificationOptions.scopeKey,
-        archive: force ? null : existingArchive,
-        force: Boolean(force),
+        archive: existingArchive,
+        force: Boolean(force), retryUnfinished: Boolean(retryUnfinished),
         preferFrozenArchive: Boolean(ARCHIVE_RUN_ID && !force),
         fetchImpl: window.fetch.bind(window),
+        signal: controller.signal,
+        onProgress: async checkpoint => {
+          if (!stillCurrent()) { controller.abort(); return; }
+          checkpoint.archive.configuration = configuration;
+          const patch = { runId: ARCHIVE_RUN_ID, analysisRunId: String(analysis.runId || ''),
+            storeId: String(analysis.storeId || ''), archive: checkpoint.archive,
+            expectedConfigRevision: Number(configuration.revision) || 0 };
+          xhsClassificationPendingPatch = { identity, patch };
+          try {
+            await requestBridge('patchXhsSearchClassification', patch, 45000);
+            if (stillCurrent()) xhsAnalysis.pgy.searchClassification = checkpoint.archive;
+          } catch {
+            xhsClassificationArchiveSaveFailed = true;
+            if (stillCurrent()) xhsAnalysis.pgy.searchClassification = checkpoint.archive;
+            throw new Error('CLASSIFICATION_ARCHIVE_SAVE_FAILED');
+          }
+        },
       });
+      if (!stillCurrent()) return;
+      result.archive.configuration = configuration;
+      // A wholly failed AI request must not replace a previously reviewed result.
+      if (result.modelErrorCode && !Number(xhsObject(result.archive.semanticRun).classifiedCount) &&
+          xhsArray(existingArchive.entries).length && !retryUnfinished) {
+        xhsClassificationErrorCode = String(result.modelErrorCode);
+        return;
+      }
       pgy.searchClassification = result.archive;
       analysis.pgy = pgy;
       xhsAnalysis = analysis;
@@ -1565,9 +1889,12 @@
         analysisRunId: String(analysis.runId || ''),
         storeId: String(analysis.storeId || ''),
         archive: result.archive,
+        expectedConfigRevision: Number(configuration.revision) || 0,
       };
+      xhsClassificationPendingPatch = { identity, patch: archivePatch };
       let archiveSaved = false;
       for (let attempt = 0; attempt < 3 && !archiveSaved; attempt += 1) {
+        if (!stillCurrent()) return;
         try {
           await requestBridge('patchXhsSearchClassification', archivePatch, 45000);
           archiveSaved = true;
@@ -1578,9 +1905,11 @@
         }
       }
       xhsClassificationArchiveSaveFailed = !archiveSaved;
+      if (archiveSaved) xhsClassificationPendingPatch = null;
     } catch (error) {
       xhsClassificationErrorCode = 'CLASSIFICATION_FAILED';
     } finally {
+      if (xhsClassificationController && xhsClassificationController.controller === controller) xhsClassificationController = null;
       const rerunRequested = xhsClassificationRerunRequested;
       const rerunForce = xhsClassificationRerunForce;
       xhsClassificationRerunRequested = false;
@@ -1596,45 +1925,18 @@
   }
 
   function scheduleXhsSearchClassification() {
-    if (BUILDER_MODE) return;
+    if (BUILDER_MODE || !canEditXhsClassification()) return;
     const analysis = xhsObject(xhsAnalysis);
     const pgy = xhsObject(analysis.pgy);
     if (!xhsArray(pgy.facts).length) return;
     const existingSearchClassification = xhsObject(pgy.searchClassification);
-    const archivedClassificationReady = existingSearchClassification.schema ===
-        'xhsSearchClassificationArchiveV1' &&
-      Number(existingSearchClassification.schemaVersion) === 1 &&
-      Array.isArray(existingSearchClassification.entries);
-    const archivedEngine = xhsObject(existingSearchClassification.engine);
-    const archivedRulesetReady = String(archivedEngine.provider || '') === 'rules' &&
-      String(archivedEngine.rulesetVersion || '') === 'xhs-search-sheba-style-v3';
-    const archivedStatus = String(existingSearchClassification.status || '');
-    const archivedSemanticRun = xhsObject(existingSearchClassification.semanticRun);
-    const archivedErrorCode = String(archivedSemanticRun.errorCode || '');
-    const archivedCandidateCount = Math.max(0, Number(archivedSemanticRun.candidateCount) || 0);
-    const archivedAttemptedCount = Math.max(0, Number(archivedSemanticRun.attemptedCount) || 0);
-    const archivedNeedsReviewCount = xhsArray(existingSearchClassification.entries).filter((entry) => (
-      xhsObject(xhsObject(entry).effective).needsReview === true
-    )).length;
-    const terminalSemanticError = archivedErrorCode === 'MODEL_CANDIDATE_BUDGET_REACHED';
-    const archivedRulesOnlyFinal = archivedStatus === 'rules_only' && (
-      terminalSemanticError ||
-      (!archivedErrorCode && (
-        archivedAttemptedCount > 0 ||
-        (archivedCandidateCount === 0 && archivedNeedsReviewCount === 0)
-      ))
-    );
-    const archivedClassificationFinal = archivedClassificationReady && archivedRulesetReady && (
-      archivedStatus === 'complete' ||
-      (archivedStatus === 'partial' && (!archivedErrorCode || terminalSemanticError)) ||
-      archivedRulesOnlyFinal
-    );
-    if (ARCHIVE_RUN_ID && archivedClassificationFinal) return;
+    const archivedClassificationReady = Array.isArray(existingSearchClassification.entries);
+    // Historical reports and reviewed archives are immutable until explicit reclassification.
+    if (archivedClassificationReady || ARCHIVE_RUN_ID) return;
     const identity = xhsClassificationIdentity(analysis, pgy);
     if (!identity || identity === xhsClassificationAttemptKey) return;
     xhsClassificationAttemptKey = identity;
-    const forceSemanticRetry = Boolean(ARCHIVE_RUN_ID && archivedClassificationReady);
-    window.setTimeout(() => { runXhsSearchClassification(forceSemanticRetry); }, 0);
+    window.setTimeout(() => { runXhsSearchClassification(false); }, 0);
   }
 
   function xhsNoteSnapshotIdentity(analysis) {
@@ -1970,7 +2272,7 @@
   function xhsClassificationSourceLabel(value) {
     return {
       override: '人工', manual: '人工', fact: '店铺事实', hybrid: '历史联合分类',
-      qwen: '历史模型分类', openai: '历史模型分类', rule: '行业规则', heuristic: '行业规则',
+      qwen: '千问 AI', openai: '历史模型分类', rule: '行业规则', heuristic: '行业规则',
     }[String(value || '')] || '规则';
   }
 
@@ -1981,11 +2283,15 @@
     const effectiveErrorCode = xhsClassificationErrorCode || archivedErrorCode;
     const reviewCount = xhsArray(allKeywords).filter((row) => row && row.needsReview === true).length;
     let statusCopy = '等待生成稳定分类目录';
-    if (xhsClassificationRunning) statusCopy = '正在按店铺词典与行业规则分类…';
+    if (xhsClassificationRunning) statusCopy = '正在分类，请勿关闭报告…';
     else if (xhsClassificationArchiveSaveFailed) {
-      statusCopy = '分类已完成，但归档保存失败；请稍后重新分类以保存结果';
-    } else if (status === 'complete' || status === 'rules_only') statusCopy = '行业规则分类完成';
-    else if (status === 'partial') statusCopy = '行业规则分类完成，部分词建议复核';
+      statusCopy = '分类已完成，但归档保存失败；可单独重试保存，无需调用模型';
+    } else if (status === 'complete' && xhsObject(archive.engine).provider === 'assistant') statusCopy = 'AI 分类已归档';
+    else if (status === 'complete') statusCopy = xhsObject(archive.engine).provider === 'qwen' ? '千问 AI 分类完成' : '行业规则分类完成';
+    else if (status === 'rules_only') statusCopy = '仅规则分类';
+    else if (status === 'partial') statusCopy = 'AI 部分成功，可继续未完成词';
+    if (effectiveErrorCode) statusCopy += ' · ' + (/AUTH|KEY|CREDENTIAL|CONFIG|SESSION/.test(effectiveErrorCode)
+      ? '请检查千问密钥、模型配置或重新登录后重试' : '模型请求失败，可重试未完成词');
     const sources = [...new Set(xhsArray(allKeywords).map((row) => String(
       row && row.classificationSource || ''
     )).filter(Boolean))];
@@ -2001,7 +2307,10 @@
       '</select></label><label class="xhs-review-toggle"><input type="checkbox" data-xhs-review-only' +
       (xhsPgySearchFilters.reviewRequired === true ? ' checked' : '') +
       '><span>仅看待复核</span></label><button type="button" data-xhs-reclassify' +
-      (xhsClassificationRunning ? ' disabled' : '') + '>按当前规则重新分类</button></div>';
+      (xhsClassificationRunning || !canEditXhsClassification() ? ' disabled' : '') + '>重新分类</button>' +
+      '<button type="button" data-xhs-classification-resume' +
+      (xhsClassificationRunning || !canEditXhsClassification() ? ' disabled' : '') + '>继续未完成词</button>' +
+      (xhsClassificationArchiveSaveFailed ? '<button type="button" data-xhs-classification-retry-save>重试保存归档</button>' : '') + '</div>';
   }
 
   function buildXhsPgySearchKeywordTable(view) {
@@ -2084,7 +2393,7 @@
       '<p class="xhs-control-note" data-xhs-export-pgy-search-note>' +
       escapeHtml('已展示 ' + keywords.length + ' / ' + allKeywords.length +
         ' 个聚合词，按曝光降序排列' + detailCopy) +
-      '</p>' + metricCards + classificationToolbar +
+      '</p>' + buildXhsClassificationSettingsMarkup(xhsAnalysis) + metricCards + classificationToolbar +
       '<details class="xhs-pgy-keyword-rules"><summary>分类标准与规则口径 · ' +
       escapeHtml(profileId) + '</summary><p><strong>当前行业模板：</strong>' +
       escapeHtml(profileLabel) + '；' + escapeHtml(profileScope) + '。</p>' +
@@ -2388,11 +2697,12 @@
   }
 
   function aggregateXhsJuguang(spotlight) {
-    const rows = xhsArray(spotlight.daily);
+    const rows = filterXhsSourceAccounts(spotlight.daily, 'juguang');
     const placementUnavailable = xhsPlacementFactsUnavailable(rows);
     const groupBy = normalizedXhsGroupBy(placementUnavailable);
     const model = window.XhsReportModel;
-    if (rows.length && model && typeof model.aggregateSpotlight === 'function') {
+    if ((rows.length || (xhsSourceAccountFilters.juguang && xhsArray(spotlight.daily).length)) &&
+        model && typeof model.aggregateSpotlight === 'function') {
       try {
         const selectedFilter = (dimension, filterKey) => {
           const requested = xhsArray(xhsJuguangFilters[filterKey])[0];
@@ -3336,6 +3646,33 @@
       rows + '</tbody></table></div>';
   }
 
+  function buildXhsMatchedCosts(star) {
+    const matching = xhsObject(star && star.costMatching);
+    if (matching.schemaVersion !== 1) return '';
+    const store = xhsObject(matching.store);
+    const rows = (values, label) => xhsArray(values).map(value => {
+      const pending = Number(value.unallocatedNoteCount) || 0;
+      const state = value.coverage === 'complete' && !pending ? '匹配完整' : '部分匹配';
+      return '<tr><td>' + escapeHtml(label) + '</td><td>' + escapeHtml(value.name || value.title || value.id || value.noteId || '') +
+        '</td><td>' + formatMoney(value.creator) + '</td><td>' + formatMoney(value.advertising) +
+        '</td><td>' + formatMoney(value.total) + '</td><td>' + escapeHtml(state) +
+        (pending ? '；' + formatInteger(pending) + ' 篇待分配' : '') +
+        (value.businessIdentityVerified === false ? '；仅报表关系，非已验证业务订单' : '') + '</td></tr>';
+    }).join('');
+    const table = (values, label) => '<div class="report-table-block"><table><thead><tr><th>层级</th><th>名称 / ID</th>' +
+      '<th>已匹配达人花费</th><th>已匹配期内广告花费</th><th>已匹配合计</th><th>覆盖情况</th></tr></thead><tbody>' +
+      rows(values, label) + '</tbody></table></div>';
+    return '<section class="xhs-star-summary" data-xhs-cost-matching><h4>笔记匹配成本</h4>' +
+      '<p>按笔记 ID 匹配蒲公英合作费＋平台费（不因发布日期在期外而清零），以及所选统计期内聚光花费；逐级归属到订单、项目和全店，不均摊、不重复计费。</p>' +
+      '<p>以下为已匹配金额，' + (store.coverage === 'complete' ? '源数据匹配完整。' : '缺采或未匹配部分仍待补齐，不代表完整总成本，也不据此计算正式 ROI。') +
+      '待分配到订单：' + formatMoney(xhsObject(matching.unassignedOrders).total) +
+      '；待分配到项目：' + formatMoney(xhsObject(matching.unassignedProjects).total) + '（已包含在全店匹配金额内）。</p>' +
+      table([Object.assign({ name: '全店星河笔记去重汇总' }, store)], '全店') +
+      '<details><summary>项目匹配花费</summary>' + table(matching.projects, '项目') + '</details>' +
+      '<details><summary>订单匹配花费</summary>' + table(matching.orders, '订单') + '</details>' +
+      '<details><summary>笔记匹配花费</summary>' + table(matching.notes, '笔记') + '</details></section>';
+  }
+
   function buildXhsMarkup(options) {
     const staticExport = Boolean(options && options.staticExport);
     const interactiveExport = staticExport && Boolean(options && options.interactiveExport);
@@ -3372,8 +3709,8 @@
       ['任务期外广告花费', formatMoney(xhsOwnOrFallback(overview, 'outsideTaskAdSpend', costs.juguangOutsideTask))],
       ['任务周期未知广告花费', formatMoney(xhsOwnOrFallback(overview, 'unknownTaskAdSpend', costs.juguangUnknownTask))],
       ['任务ROI', formatDecimal(xhsOwnOrFallback(overview, 'taskRoi', management.starTaskResult && management.starTaskResult.roi), 2)],
-      ['任务外直达ROI', formatDecimal(xhsOwnOrFallback(overview, 'outsideDirectRoi', management.outsideDirectResult && management.outsideDirectResult.roi), 2)],
-      ['直达ROI', formatDecimal(xhsOwnOrFallback(overview, 'directRoi', management.directResult && management.directResult.roi), 2)],
+      ['任务外直达ROI', xhsFormatRoi(xhsOwnOrFallback(overview, 'outsideDirectRoi', management.outsideDirectResult && management.outsideDirectResult.roi), overview.outsideDirectRoiStatus)],
+      ['直达ROI', xhsFormatRoi(xhsOwnOrFallback(overview, 'directRoi', management.directResult && management.directResult.roi), overview.directRoiStatus)],
     ], 'xhs-account-metrics');
     const taskBuckets = xhsArray(analysis.spotlight && analysis.spotlight.byTaskObjective);
     const bucketRows = taskBuckets.length ? taskBuckets.map((row) => '<tr><td>' +
@@ -3421,6 +3758,7 @@
         ? '<p class="xhs-inline-warning" role="alert">蒲公英官方汇总未完成：以下仅展示已采集的笔记明细及其合计，尚未通过官方汇总对账，请勿据此确认总账。</p>'
         : '') +
       buildXhsPgyLinkCoverageNotice(pgyView) +
+      buildXhsSourceAccountFilter(analysis, 'pgy') +
       buildXhsPgyDateControls(pgyView, staticExport && !interactiveExport, interactiveExport) +
       xhsKpiMarkup([
         ['时间筛选内笔记数', formatInteger(xhsFirstValue(pgy.noteCount, pgy.reportedNoteCount)), '', pgyExportMetric('pgy.noteCount')],
@@ -3463,6 +3801,7 @@
       xhsPanelHeading('JUGUANG', '聚光投放分析',
         '任务期按笔记关联的星河任务起止日期逐日判定；周期证据不完整的消耗单列为未知',
         '账户 → 营销诉求 → 投放位置') +
+      buildXhsSourceAccountFilter(analysis, 'juguang') +
       buildXhsJuguangControls(spotlightDaily, staticExport && !interactiveExport,
         legacySpotlightFactsUnavailable, spotlightModelUnavailable, spotlightPlacementUnavailable,
         interactiveExport) +
@@ -3524,6 +3863,7 @@
     const starSummaryFilters = interactiveExport ? { projectId: '', taskId: '' } : xhsStarFilters;
     const starPanel = '<section class="xhs-report-panel" data-xhs-panel="star-analysis">' +
       xhsPanelHeading('TAOBAO STAR', '星河分析', '指标保留各层星河原生汇总；花费从唯一归属笔记向上汇总到任务和项目，不均摊', '店铺 → 项目 → 任务') +
+      buildXhsMatchedCosts(star) +
       '<section class="xhs-star-summary"><div class="xhs-subsection-heading"><h4>星河全店汇总</h4><span>全店 GMV 口径</span></div>' +
       xhsStarMetricCards(storeMetrics, storeCosts, { storeRoi, taskRoi: storeTaskRoi }) +
       '<div class="xhs-subsection-heading xhs-star-investment-heading"><h5>投入与投放拆分</h5><span>已合并账户总投入及任务期内外广告数据</span></div>' +
@@ -3991,16 +4331,20 @@
       schema: 'xhsInteractiveExportV1',
       schemaVersion: 1,
       pgy: {
+        sourceAccountId: xhsSourceAccountFilters.pgy,
         facts: xhsArray(pgy.facts),
         dateRange: currentXhsPgyDateRange(analysis, pgy),
         spuName: xhsPgySpuName,
         projectName: xhsPgyProjectName,
         searchKeywordProfile: xhsObject(pgy.searchKeywordProfile),
+        searchClassification: xhsObject(pgy.searchClassification),
+        scopeKey: analysis.storeId ? 'store:' + String(analysis.storeId) : '*',
         searchFilters: normalizedXhsPgySearchFilters(xhsPgySearchFilters),
         asOf: currentShanghaiDate(),
         coverage: String(pgy.coverage || ''),
       },
       spotlight: {
+        sourceAccountId: xhsSourceAccountFilters.juguang,
         daily: xhsArray(spotlight.daily),
         byAccount: xhsArray(spotlight.byAccount),
         mode: xhsJuguangMode,
@@ -4329,8 +4673,7 @@
           escape(row && row.confidence || '低') + ' ' + compactPercent(row && row.confidenceScore) +
           '</td><td>' + integer(row && row.impressions) + '</td><td>' + integer(row && row.reads) +
           '</td><td>' + compactPercent(row && row.clickRate) + '</td><td>' +
-          renderPgySearchKeywordNotes(row) + '</td><td><button type="button" class="xhs-keyword-correct" ' +
-          'data-xhs-correct-keyword="' + escape(row && row.keyword || '') + '">纠正</button></td></tr>';
+          renderPgySearchKeywordNotes(row) + '</td><td>—</td></tr>';
       }).join('') : '<tr><td colspan="12">' + escape(emptyCopy) + '</td></tr>';
       var totalRow = '<tr class="xhs-total-row" data-xhs-pgy-search-total="keywords"><th scope="row">' +
         '当前筛选汇总 · ' + integer(keywordTotal.keywordCount || 0) + ' 个词</th><td>-</td><td colspan="5">' +
@@ -4374,6 +4717,8 @@
           facts: filtered, dateRange: dateRange, spuName: '', asOf: summary && summary.asOf,
           searchClassification: {
             profileId: pgySearchProfileId,
+            classificationArchive: object(snapshot.pgy.searchClassification),
+            scopeKey: snapshot.pgy.scopeKey || '*',
           },
         });
         if (['partial', 'unavailable'].includes(String(snapshot.pgy.coverage || ''))) {
@@ -4421,11 +4766,13 @@
 
     function renderPgy() {
       var source = object(snapshot.pgy);
-      var facts = list(source.facts);
+      var loginAccount = document.querySelector('[data-xhs-source-account="pgy"]');
+      var sourceAccountId = loginAccount ? loginAccount.value : source.sourceAccountId;
+      var facts = list(source.facts).filter(function (row) { return !sourceAccountId || list(row.sourceAccountIds).includes(sourceAccountId); });
       var spu = document.querySelector('[data-xhs-pgy-spu]');
       var from = document.querySelector('[data-xhs-pgy-date="from"]');
       var to = document.querySelector('[data-xhs-pgy-date="to"]');
-      if (!facts.length || !spu || !from || !to || typeof model.aggregatePgyFacts !== 'function') return;
+      if (!spu || !from || !to || typeof model.aggregatePgyFacts !== 'function') return;
       var dateRange = { from: String(from.value || ''), to: String(to.value || '') };
       var summary;
       try {
@@ -4433,6 +4780,8 @@
           facts: facts, dateRange: dateRange, spuName: String(spu.value || ''), asOf: source.asOf,
           searchClassification: {
             profileId: pgySearchProfileId,
+            classificationArchive: object(source.searchClassification),
+            scopeKey: source.scopeKey || '*',
           },
         });
       } catch (error) {
@@ -4555,7 +4904,11 @@
       });
       var aggregation;
       try {
-        aggregation = model.aggregateSpotlight({ rows: list(spotlight.daily), groupBy: groupBy, filters: filters });
+        var loginAccount = document.querySelector('[data-xhs-source-account="juguang"]');
+        var sourceAccountId = loginAccount ? loginAccount.value : spotlight.sourceAccountId;
+        aggregation = model.aggregateSpotlight({ rows: list(spotlight.daily).filter(function (row) {
+          return !sourceAccountId || list(row.sourceAccountIds).includes(sourceAccountId);
+        }), groupBy: groupBy, filters: filters });
       } catch (error) {
         status('juguang', '分组条件无效：' + String(error && error.message || error));
         return;
@@ -4907,10 +5260,56 @@
       });
     });
     updateTaskOptions();
+    Array.from(document.querySelectorAll('[data-xhs-source-account]')).forEach(function (control) {
+      control.addEventListener('change', function () {
+        if (control.getAttribute('data-xhs-source-account') === 'pgy') renderPgy();
+        else renderJuguang();
+      });
+    });
     renderPgy();
     renderJuguang();
     applyStarFilters();
     applyNoteFilters();
+  }
+
+  function cleanXhsExportMarkup(markup) {
+    const template = document.createElement('template');
+    template.innerHTML = markup;
+    template.content.querySelectorAll([
+      '[data-xhs-panel="account-overview"]', '[data-xhs-panel="platform-evidence"]',
+      '.xhs-source-grid', '.xhs-quality-panel', '.xhs-pgy-keyword-rules',
+      '.xhs-panel-heading p', '.xhs-panel-heading > b', '.xhs-control-note',
+      '[data-xhs-cost-matching] > p', '.xhs-classification-state',
+      '[data-xhs-reclassify]', '.xhs-keyword-correct', '[data-xhs-classification-settings]',
+      '[data-xhs-classification-resume]', '[data-xhs-classification-retry-save]',
+    ].join(',')).forEach(element => element.remove());
+    // Remove explanatory captions, not amounts, data coverage or filter controls.
+    template.content.querySelectorAll('.xhs-subsection-heading > span, p').forEach(element => {
+      if (/口径|逐级归属|不均摊|技术详情|修复过程|对账|完整性校验/.test(element.textContent || '')) element.remove();
+    });
+    return template.innerHTML;
+  }
+
+  function cleanExportReportCaptions(markup) {
+    const template = document.createElement('template');
+    template.innerHTML = markup;
+    template.content.querySelectorAll('.wxt-report-foot').forEach(element => element.remove());
+    template.content.querySelectorAll('p').forEach(element => {
+      if (!/口径|技术说明|修复说明/.test(element.textContent || '')) return;
+      if (/估算/.test(element.textContent || '')) element.textContent = '估算';
+      else element.remove();
+    });
+    template.content.querySelectorAll('details').forEach(element => {
+      const summary = element.querySelector('summary');
+      if (summary && /原始字段|技术详情|口径说明/.test(summary.textContent || '')) element.remove();
+    });
+    template.content.querySelectorAll('td, label').forEach(element => {
+      Array.from(element.childNodes || []).forEach(node => {
+        if (node.nodeType === 3) node.textContent = String(node.textContent || '')
+          .replace(/归因口径/g, '归因方式').replace(/日口径/g, '日');
+      });
+    });
+    return template.innerHTML;
   }
 
   function buildExportReportDocument(metadata) {
@@ -4993,7 +5392,7 @@
         subtitle: '店铺 → 项目 → 任务汇总 · 笔记独立筛选',
         hasData: sectionHasData('adstar'),
         content: sectionHasData('adstar')
-          ? buildXhsMarkup({ staticExport: true, interactiveExport: true, platform: 'adstar' })
+          ? cleanXhsExportMarkup(buildXhsMarkup({ staticExport: true, interactiveExport: true, platform: 'adstar' }))
           : missingSection('adstar'),
       },
       {
@@ -5001,7 +5400,7 @@
         subtitle: '报备笔记、合作金额、平台服务费与内容表现',
         hasData: sectionHasData('pgy'),
         content: sectionHasData('pgy')
-          ? buildXhsMarkup({ staticExport: true, interactiveExport: true, platform: 'pgy' })
+          ? cleanXhsExportMarkup(buildXhsMarkup({ staticExport: true, interactiveExport: true, platform: 'pgy' }))
           : missingSection('pgy'),
       },
       {
@@ -5009,7 +5408,7 @@
         subtitle: '账户 → 营销诉求 → 投放位置 · 星河任务期对齐',
         hasData: sectionHasData('juguang'),
         content: sectionHasData('juguang')
-          ? buildXhsMarkup({ staticExport: true, interactiveExport: true, platform: 'juguang' })
+          ? cleanXhsExportMarkup(buildXhsMarkup({ staticExport: true, interactiveExport: true, platform: 'juguang' }))
           : missingSection('juguang'),
       },
     ];
@@ -5033,7 +5432,7 @@
       (section.key === initialSection ? '' : ' hidden') + '><header class="export-section-head"><div><span>' +
       String(section.index).padStart(2, '0') + ' / ' + String(sections.length).padStart(2, '0') +
       '</span><h1>' + section.title + '</h1><p>' + section.subtitle +
-      '</p></div></header><div class="export-section-body">' + section.content + '</div></section>').join('');
+      '</p></div></header><div class="export-section-body">' + cleanExportReportCaptions(section.content) + '</div></section>').join('');
     const sharedViewerStyles = collectExportViewerStyles();
     const standaloneModuleStyles = sharedViewerStyles || (
       XHS_EXPORT_STYLES + GUANGHE_EXPORT_STYLES + dmpExportStyles()
@@ -5182,6 +5581,7 @@
       xhsStarExpanded: { ...xhsStarExpanded },
       xhsStarSnapshotKey,
       xhsPgyDateRange: { ...xhsPgyDateRange },
+      xhsSourceAccountFilters: { ...xhsSourceAccountFilters },
       xhsPgySpuName,
       xhsPgyProjectName,
       xhsPgySearchFilters: { ...xhsPgySearchFilters },
@@ -5216,6 +5616,7 @@
       xhsStarExpanded = previous.xhsStarExpanded;
       xhsStarSnapshotKey = previous.xhsStarSnapshotKey;
       xhsPgyDateRange = previous.xhsPgyDateRange;
+      xhsSourceAccountFilters = previous.xhsSourceAccountFilters;
       xhsPgySpuName = previous.xhsPgySpuName;
       xhsPgyProjectName = previous.xhsPgyProjectName;
       xhsPgySearchFilters = previous.xhsPgySearchFilters;
@@ -5391,6 +5792,48 @@
   });
 
   if (xhsPgyReport) xhsPgyReport.addEventListener("click", (event) => {
+    const settingsAction = event.target && event.target.closest && event.target.closest(
+      '[data-xhs-classification-save],[data-xhs-classification-save-run],[data-xhs-qwen-save],[data-xhs-qwen-delete]'
+    );
+    if (settingsAction && !settingsAction.disabled) {
+      const panel = settingsAction.closest('[data-xhs-classification-settings]');
+      const message = panel.querySelector('[data-xhs-settings-message]');
+      if (!canEditXhsClassification()) return;
+      settingsAction.disabled = true;
+      (async () => {
+        if (settingsAction.hasAttribute('data-xhs-qwen-save') || settingsAction.hasAttribute('data-xhs-qwen-delete')) {
+          const input = panel.querySelector('[data-xhs-qwen-key]');
+          const remove = settingsAction.hasAttribute('data-xhs-qwen-delete');
+          const key = input.value.trim();
+          input.value = '';
+          if (!remove && !key) throw new Error('请输入千问 API 密钥。');
+          const response = await window.fetch('/api/qwen-settings', { method: remove ? 'DELETE' : 'PUT',
+            credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+            ...(remove ? {} : { body: JSON.stringify({ apiKey: key }) }) });
+          if (!response.ok) throw new Error('密钥保存失败，请检查权限或重新登录。');
+          message.textContent = remove ? '密钥已清除。' : '密钥已安全保存。';
+        } else {
+          await saveXhsClassificationSettings(panel, settingsAction.hasAttribute('data-xhs-classification-save-run'));
+          const next = xhsPgyReport.querySelector('[data-xhs-settings-message]');
+          if (next) next.textContent = '设置已保存。';
+        }
+      })().catch(error => { message.textContent = String(error && error.message || '保存失败，请重试。'); })
+        .finally(() => { settingsAction.disabled = false; });
+      return;
+    }
+    const resume = event.target && event.target.closest && event.target.closest('[data-xhs-classification-resume]');
+    if (resume && !resume.disabled) { runXhsSearchClassification(false, true); return; }
+    const retrySave = event.target && event.target.closest && event.target.closest('[data-xhs-classification-retry-save]');
+    if (retrySave && canEditXhsClassification() && xhsClassificationPendingPatch) {
+      const pending = xhsClassificationPendingPatch;
+      if (pending.identity !== xhsClassificationIdentity(xhsAnalysis, xhsObject(xhsAnalysis).pgy)) return;
+      retrySave.disabled = true;
+      requestBridge('patchXhsSearchClassification', pending.patch, 45000).then(() => {
+        if (xhsClassificationPendingPatch !== pending) return;
+        xhsClassificationArchiveSaveFailed = false; xhsClassificationPendingPatch = null; renderXhs();
+      }).catch(() => { retrySave.disabled = false; });
+      return;
+    }
     const category = event.target && event.target.closest && event.target.closest(
       '[data-xhs-pgy-search-filter][data-xhs-pgy-search-value]'
     );
@@ -5428,6 +5871,15 @@
     const toggle = event.target && event.target.closest && event.target.closest('[data-xhs-pgy-note-toggle]');
     if (!toggle || toggle.disabled) return;
     xhsPgyNoteExpanded = !xhsPgyNoteExpanded;
+    renderXhs();
+  });
+
+  document.addEventListener('change', event => {
+    const control = event.target && event.target.closest && event.target.closest('[data-xhs-source-account]');
+    if (!control) return;
+    const platform = control.getAttribute('data-xhs-source-account');
+    if (!['pgy', 'juguang'].includes(platform)) return;
+    xhsSourceAccountFilters[platform] = String(control.value || '');
     renderXhs();
   });
 

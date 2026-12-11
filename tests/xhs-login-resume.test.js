@@ -30,6 +30,7 @@ function createHarness(options = {}) {
         error.tabId = 27;
         throw error;
       }
+      if (options.sessionResult) return { ...options.sessionResult };
       return { state: 'loggedIn', tabId: platform === 'pgy' ? 21 : 22 };
     },
   });
@@ -71,6 +72,31 @@ test('verification resume continues through the same direct product sessions', a
     { type: 'ensure', platform: 'pgy' },
     { type: 'ensure', platform: 'juguang' },
   ]);
+});
+
+test('captcha resume preserves submitted credential evidence only for the same platform and tab', async () => {
+  const harness = createHarness({ sessionResult: { state: 'loggedIn', tabId: 21, taskSessionReused: true } });
+  const result = await harness.context.loginXhsAccountUnderTest({}, {
+    platforms: ['pgy'], resume: true,
+    resumeContext: { platform: 'pgy', tabId: 21, credentialSubmitted: true },
+  });
+  assert.equal(result.platforms.pgy.credentialSubmitted, true);
+  assert.equal(result.platforms.pgy.taskSessionReused, true);
+});
+
+test('captcha resume cannot transfer submitted credential evidence to another platform or tab', async t => {
+  const cases = [
+    { name: 'different platform', context: { platform: 'juguang', tabId: 21, credentialSubmitted: true } },
+    { name: 'different tab', context: { platform: 'pgy', tabId: 999, credentialSubmitted: true } },
+    { name: 'shared task session without submitted credentials', context: { platform: 'pgy', tabId: 21, taskSessionEstablished: true } },
+  ];
+  for (const item of cases) await t.test(item.name, async () => {
+    const harness = createHarness({ sessionResult: { state: 'loggedIn', tabId: 21, taskSessionReused: true } });
+    const result = await harness.context.loginXhsAccountUnderTest({}, {
+      platforms: ['pgy'], resume: true, resumeContext: item.context,
+    });
+    assert.notEqual(result.platforms.pgy.credentialSubmitted, true);
+  });
 });
 
 test('XHS verification errors are annotated with the product that owns the challenge tab', async () => {

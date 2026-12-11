@@ -37,97 +37,8 @@
   let selectedStoreId = '';
   let activeMode = 'current';
   let refreshing = false;
-  let pgyClassificationFormStoreId = '';
-  let pgyClassificationFormDirty = false;
-  let pgyClassificationSaving = false;
-  let pgyClassificationDraftsByStore = new Map();
   let currentTaskStarting = false;
   let initialStoreQueryConsumed = false;
-
-  const CLASSIFICATION_PROFILE_IDS = Object.freeze({
-    auto: 'auto',
-    pet: 'sheba-cat-food-v1',
-    furniture: 'home-furnishing-v1',
-    supplement: 'health-supplements-v1',
-    custom: 'cross-industry-generic-v1',
-  });
-  const CLASSIFICATION_TEMPLATE_HINTS = Object.freeze({
-    auto: '依据店铺词库和采集内容自动选择宠物、家具、保健品或通用模板。',
-    pet: '适用于宠物食品、用品、健康与喂养相关搜索词。',
-    furniture: '适用于家具、家居、装修、使用场景与养护相关搜索词。',
-    supplement: '适用于保健品、营养补充、安全副作用与服用方式相关搜索词。',
-    custom: '使用通用跨行业模板，并以自定义行业名称辅助人工复核。',
-  });
-
-  function cleanClassificationText(value, maxLength) {
-    if (typeof value !== 'string' && typeof value !== 'number') return '';
-    return String(value).normalize('NFKC').trim().replace(/\s+/gu, ' ').slice(0, maxLength);
-  }
-
-  function parseClassificationTerms(value) {
-    const result = [];
-    const seen = new Set();
-    const source = Array.isArray(value) ? value.join('\n') : String(value == null ? '' : value);
-    for (const raw of source.split(/[\n,，;；]+/u).slice(0, 400)) {
-      const term = cleanClassificationText(raw, 64);
-      const key = term.toLocaleLowerCase('zh-CN');
-      if (!term || seen.has(key)) continue;
-      seen.add(key);
-      result.push(term);
-      if (result.length >= 200) break;
-    }
-    return result;
-  }
-
-  function classificationTemplateFor(value) {
-    const source = isPlainObject(value) ? value : {};
-    const profileId = cleanClassificationText(source.profileId, 96);
-    return Object.keys(CLASSIFICATION_PROFILE_IDS).find((template) => (
-      CLASSIFICATION_PROFILE_IDS[template] === profileId
-    )) || (cleanClassificationText(source.customIndustry, 120) ? 'custom' : 'auto');
-  }
-
-  function buildStoreClassification(currentValue, draftValue, updatedAtValue) {
-    const current = isPlainObject(currentValue) ? currentValue : {};
-    const draft = isPlainObject(draftValue) ? draftValue : {};
-    const template = Object.prototype.hasOwnProperty.call(CLASSIFICATION_PROFILE_IDS, draft.template)
-      ? draft.template
-      : 'auto';
-    const currentRevision = Number(current.revision);
-    const revision = Number.isSafeInteger(currentRevision) && currentRevision >= 0
-      ? Math.min(currentRevision + 1, 2147483647)
-      : 1;
-    const requestedUpdatedAt = Number(updatedAtValue);
-    return {
-      schema: 1,
-      profileId: CLASSIFICATION_PROFILE_IDS[template],
-      customIndustry: template === 'custom'
-        ? cleanClassificationText(draft.customIndustry, 120)
-        : '',
-      ownBrandTerms: parseClassificationTerms(draft.ownBrandTerms),
-      ownProductTerms: parseClassificationTerms(draft.ownProductTerms),
-      competitorTerms: parseClassificationTerms(draft.competitorTerms),
-      semantic: { enabled: false },
-      manualOverrides: (Array.isArray(current.manualOverrides) ? current.manualOverrides : [])
-        .filter(isPlainObject).slice(0, 500),
-      revision,
-      updatedAt: Number.isSafeInteger(requestedUpdatedAt) && requestedUpdatedAt > 0
-        ? requestedUpdatedAt
-        : Date.now(),
-    };
-  }
-
-  function classificationConfigMatches(currentValue, nextValue) {
-    const current = isPlainObject(currentValue) ? currentValue : {};
-    const next = isPlainObject(nextValue) ? nextValue : {};
-    return Number(current.schema) === 1 &&
-      cleanClassificationText(current.profileId, 96) === cleanClassificationText(next.profileId, 96) &&
-      cleanClassificationText(current.customIndustry, 120) === cleanClassificationText(next.customIndustry, 120) &&
-      JSON.stringify(parseClassificationTerms(current.ownBrandTerms)) === JSON.stringify(next.ownBrandTerms || []) &&
-      JSON.stringify(parseClassificationTerms(current.ownProductTerms)) === JSON.stringify(next.ownProductTerms || []) &&
-      JSON.stringify(parseClassificationTerms(current.competitorTerms)) === JSON.stringify(next.competitorTerms || []) &&
-      isPlainObject(current.semantic) && current.semantic.enabled === false;
-  }
 
   function selectedPlatforms(mode) {
     const picker = document.querySelector('[data-platform-picker="' + mode + '"]');
@@ -283,150 +194,6 @@
       year: 'numeric', month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
     }).format(date).replace(/\//g, '-');
-  }
-
-  function syncPgyClassificationTemplateFields() {
-    const templateInput = $('#pgyClassificationTemplate');
-    const customField = $('#pgyClassificationCustomIndustryField');
-    const customInput = $('#pgyClassificationCustomIndustry');
-    const hint = $('#pgyClassificationTemplateHint');
-    if (!templateInput || !customField || !customInput || !hint) return;
-    const template = templateInput.value;
-    const custom = template === 'custom';
-    customField.hidden = !custom;
-    customInput.required = custom;
-    hint.textContent = CLASSIFICATION_TEMPLATE_HINTS[template] || CLASSIFICATION_TEMPLATE_HINTS.auto;
-  }
-
-  function renderPgyClassificationForm(store, force) {
-    const templateInput = $('#pgyClassificationTemplate');
-    const customInput = $('#pgyClassificationCustomIndustry');
-    const ownBrandInput = $('#pgyClassificationOwnBrandTerms');
-    const ownProductInput = $('#pgyClassificationOwnProductTerms');
-    const competitorInput = $('#pgyClassificationCompetitorTerms');
-    const revisionMeta = $('#pgyClassificationRevisionMeta');
-    if (!templateInput || !customInput || !ownBrandInput || !ownProductInput ||
-        !competitorInput || !revisionMeta) return;
-    if (!store) {
-      pgyClassificationFormStoreId = '';
-      pgyClassificationFormDirty = false;
-      templateInput.value = 'auto';
-      customInput.value = '';
-      ownBrandInput.value = '';
-      ownProductInput.value = '';
-      competitorInput.value = '';
-      revisionMeta.textContent = '请先选择本次取数归属店铺';
-      syncPgyClassificationTemplateFields();
-      return;
-    }
-    if (!force && pgyClassificationFormDirty && pgyClassificationFormStoreId === store.id) return;
-    const classification = isPlainObject(store.classification) ? store.classification : {};
-    const cachedDraft = pgyClassificationDraftsByStore.get(store.id) || null;
-    pgyClassificationFormStoreId = store.id;
-    templateInput.value = cachedDraft && cachedDraft.template || classificationTemplateFor(classification);
-    customInput.value = cachedDraft
-      ? cleanClassificationText(cachedDraft.customIndustry, 120)
-      : cleanClassificationText(classification.customIndustry, 120);
-    ownBrandInput.value = cachedDraft
-      ? String(cachedDraft.ownBrandTerms || '')
-      : parseClassificationTerms(classification.ownBrandTerms).join('\n');
-    ownProductInput.value = cachedDraft
-      ? String(cachedDraft.ownProductTerms || '')
-      : parseClassificationTerms(classification.ownProductTerms).join('\n');
-    competitorInput.value = cachedDraft
-      ? String(cachedDraft.competitorTerms || '')
-      : parseClassificationTerms(classification.competitorTerms).join('\n');
-    const revision = Number(classification.revision);
-    const updatedAt = Number(classification.updatedAt);
-    revisionMeta.textContent = cachedDraft
-      ? '有未保存草稿，将在该店铺取数启动前保存'
-      : Number.isSafeInteger(revision) && revision > 0
-        ? '当前配置 r' + revision + (updatedAt > 0 ? ' · 更新于 ' + formatDate(updatedAt) : '')
-        : '尚未保存，将在本次取数启动前建立 r1';
-    pgyClassificationFormDirty = Boolean(cachedDraft);
-    syncPgyClassificationTemplateFields();
-  }
-
-  function pgyClassificationDraft() {
-    const templateInput = $('#pgyClassificationTemplate');
-    const customInput = $('#pgyClassificationCustomIndustry');
-    const ownBrandInput = $('#pgyClassificationOwnBrandTerms');
-    const ownProductInput = $('#pgyClassificationOwnProductTerms');
-    const competitorInput = $('#pgyClassificationCompetitorTerms');
-    return {
-      template: templateInput ? templateInput.value : 'auto',
-      customIndustry: customInput ? customInput.value : '',
-      ownBrandTerms: ownBrandInput ? ownBrandInput.value : '',
-      ownProductTerms: ownProductInput ? ownProductInput.value : '',
-      competitorTerms: competitorInput ? competitorInput.value : '',
-    };
-  }
-
-  function rememberPgyClassificationDraft() {
-    if (!pgyClassificationFormStoreId) return;
-    pgyClassificationFormDirty = true;
-    pgyClassificationDraftsByStore.set(pgyClassificationFormStoreId, pgyClassificationDraft());
-    const revisionMeta = $('#pgyClassificationRevisionMeta');
-    if (revisionMeta) revisionMeta.textContent = '有未保存草稿，将在该店铺取数启动前保存';
-  }
-
-  function renderPgyClassificationSetup(force) {
-    const panel = $('#pgyClassificationSetup');
-    const pgyInput = $('#currentPlatformPgy');
-    if (!panel) return;
-    const enabled = Boolean(pgyInput && pgyInput.checked);
-    panel.hidden = !enabled;
-    if (pgyInput) pgyInput.setAttribute('aria-expanded', String(enabled));
-    const store = storeById(selectedStoreId);
-    if (enabled) renderPgyClassificationForm(store, Boolean(force));
-    const runningAnyTask = Boolean(taskStatus && (taskStatus.running || taskStatus.cancelling));
-    const disabled = !enabled || !store || pgyClassificationSaving || currentTaskStarting || runningAnyTask;
-    panel.querySelectorAll('#pgyClassificationForm input, #pgyClassificationForm select, #pgyClassificationForm textarea').forEach((control) => {
-      control.disabled = disabled;
-    });
-    panel.classList.toggle('is-disabled', disabled);
-  }
-
-  async function persistPgyClassificationBeforeStart(store, platforms) {
-    if (!Array.isArray(platforms) || !platforms.includes('pgy')) return store;
-    if (!store || pgyClassificationFormStoreId !== store.id) {
-      throw new Error('当前店铺的蒲公英分类配置尚未载入，请重新选择店铺。');
-    }
-    const draft = pgyClassificationDraft();
-    if (draft.template === 'custom' && !cleanClassificationText(draft.customIndustry, 120)) {
-      $('#pgyClassificationCustomIndustry').focus();
-      throw new Error('选择自定义行业时，请填写行业名称。');
-    }
-    const classification = buildStoreClassification(store.classification, draft, Date.now());
-    if (classificationConfigMatches(store.classification, classification)) {
-      pgyClassificationDraftsByStore.delete(store.id);
-      pgyClassificationFormDirty = false;
-      renderPgyClassificationForm(store, true);
-      return store;
-    }
-    const nextDirectory = Object.assign({}, directory, {
-      schema: 1,
-      storeGroups: directory.storeGroups,
-      stores: directory.stores.map((item) => item.id === store.id
-        ? Object.assign({}, item, { classification })
-        : item),
-      updatedAt: classification.updatedAt,
-    });
-    pgyClassificationSaving = true;
-    renderPgyClassificationSetup(false);
-    try {
-      await request('setProjectDirectory', { directory: nextDirectory }, 45000);
-      directory = nextDirectory;
-      pgyClassificationDraftsByStore.delete(store.id);
-      pgyClassificationFormDirty = false;
-      const savedStore = storeById(store.id);
-      renderPgyClassificationForm(savedStore, true);
-      setNotice('已在取数前保存“' + store.name + '”的蒲公英分类配置 r' + classification.revision + '。', 'success');
-      return savedStore;
-    } finally {
-      pgyClassificationSaving = false;
-      renderPgyClassificationSetup(false);
-    }
   }
 
   function statusInfo(value) {
@@ -743,7 +510,7 @@
     const startButton = $('#startCurrentTaskBtn');
     $('#taskStatusDescription').textContent = '单店一键取数进度';
     startButton.disabled = !connected || !selectedStoreId || !selectedPlatforms('current').length ||
-      pgyClassificationSaving || currentTaskStarting || runningAnyTask;
+      currentTaskStarting || runningAnyTask;
     startButton.textContent = currentTaskStarting ? '正在保存并启动…' : '开始一键取数';
     ['taskGroupSelect', 'taskStoreSelect', 'xhsDateFrom', 'xhsDateTo', 'juguangConcurrentTabs']
       .forEach((id) => {
@@ -752,6 +519,13 @@
       });
     document.querySelectorAll('[data-platform-picker="current"] input, input[name="credentialMode"]')
       .forEach((input) => { input.disabled = setupLocked; });
+    const requiresXhsLogin = selectedPlatforms('current').some(platform => ['pgy', 'juguang'].includes(platform));
+    if (requiresXhsLogin) {
+      const vaultRadio = document.querySelector('input[name="credentialMode"][value="vault"]');
+      const sessionRadio = document.querySelector('input[name="credentialMode"][value="currentSession"]');
+      if (vaultRadio) vaultRadio.checked = true;
+      if (sessionRadio) { sessionRadio.checked = false; sessionRadio.disabled = true; }
+    }
     document.querySelectorAll('[data-task-mode]').forEach((button) => {
       button.disabled = currentTaskStarting;
     });
@@ -780,7 +554,7 @@
     $('#currentTaskFinishedAt').textContent = status && status.finishedAt ? formatDate(status.finishedAt) : '-';
     $('#openLatestTaskBtn').hidden = !(status && status.archiveRunId && !active);
     $('#openLatestTaskBtn').dataset.runId = status && status.archiveRunId || '';
-    renderPgyClassificationSetup(false);
+
   }
 
   function renderLogs() {
@@ -902,6 +676,13 @@
       if (!platforms.length) throw new Error('请至少选择一个平台任务。');
       validatePlatformCapabilities(platforms);
       const credentialMode = selectedCredentialMode();
+      if (credentialMode !== 'vault' && platforms.some(platform => ['pgy', 'juguang'].includes(platform))) {
+        throw new Error('蒲公英、聚光必须使用账号库：先退出，再登录所选品牌账号后取数。');
+      }
+      if (credentialMode === 'vault' && platforms.some(platform => ['pgy', 'juguang'].includes(platform)) &&
+          (!bridgeCapabilities.has('xhsMultiLoginAccountsV1') || !bridgeCapabilities.has('xhsImmediateLogoutV1'))) {
+        throw new Error('请升级并重载 2.37.64 或更新版扩展；旧版不能确保平台页面打开后立即退出并重新登录所选品牌，已阻止取数。');
+      }
       if (credentialMode === 'vault' && !accountSession.unlocked) {
         throw new Error('请先在账号库管理中解锁一次，再使用账号库自动登录。');
       }
@@ -916,10 +697,9 @@
         throw new Error('请选择有效的小红书开始和结束日期。');
       }
       const loginDescription = credentialMode === 'vault'
-        ? '使用账号库中该店铺的默认淘宝与小红书账号自动登录'
+        ? '使用该店铺的淘宝账号；蒲公英、聚光逐个平台先退出账号，再用该店铺已勾选账号的账号密码登录并取数'
         : '复用当前 Chrome 已登录账号';
       if (!window.confirm(loginDescription + '，并为“' + store.name + '”执行一键取数？')) return;
-      await persistPgyClassificationBeforeStart(store, platforms);
       taskStatus = {
         taskType,
         runMode: 'current',
@@ -1055,26 +835,15 @@
     selectedStoreId = '';
     syncSelectedStoreQuery();
     renderStoreOptions();
-    renderPgyClassificationSetup(true);
+
     renderStatus();
   });
   $('#taskStoreSelect').addEventListener('change', (event) => {
     selectedStoreId = event.currentTarget.value;
     syncSelectedStoreQuery();
-    renderPgyClassificationSetup(true);
+
     renderStatus();
   });
-  const pgyClassificationForm = $('#pgyClassificationForm');
-  if (pgyClassificationForm) {
-    pgyClassificationForm.addEventListener('input', rememberPgyClassificationDraft);
-  }
-  const pgyClassificationTemplate = $('#pgyClassificationTemplate');
-  if (pgyClassificationTemplate) {
-    pgyClassificationTemplate.addEventListener('change', () => {
-      rememberPgyClassificationDraft();
-      syncPgyClassificationTemplateFields();
-    });
-  }
   $('#startCurrentTaskBtn').addEventListener('click', () => {
     startCurrentTask().catch((error) => { setNotice(error.message, 'error'); refresh(); });
   });
@@ -1136,7 +905,7 @@
     const button = event.target.closest('[data-run-action]');
     if (button) handleRunAction(button).catch((error) => setNotice(error.message, 'error'));
   });
-  renderPgyClassificationSetup(false);
+
   initializeXhsDateRange();
   Promise.resolve(window.TaobaoCloudSync && window.TaobaoCloudSync.ready)
     .catch(() => null)

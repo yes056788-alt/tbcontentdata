@@ -58,6 +58,7 @@ function makeClassification(overrides) {
     ownBrandTerms: ['顾家'],
     ownProductTerms: ['护腰床垫'],
     competitorTerms: ['慕思'],
+    semantic: { enabled: false },
     manualOverrides: [{
       id: 'override-1',
       scopeKey: 'store-1',
@@ -315,7 +316,7 @@ async function testInitialOwnerSync() {
     }
     if (url.pathname === '/api/runs' && method === 'POST') {
       uploads.push({ type: 'run', body: JSON.parse(init.body) });
-      return jsonResponse({ created: true }, 201);
+      return jsonResponse({ stored: true }, 201);
     }
     if (url.pathname === '/api/runs/' + remoteRun.runId && method === 'GET') {
       return jsonResponse({ run: remoteRun });
@@ -356,6 +357,7 @@ async function testInitialOwnerSync() {
 async function testDirectoryClassificationUpload() {
   const now = Date.now();
   const localDirectory = makeDirectory(now - 1000, '本地家具店', makeClassification({
+    semantic: { enabled: true, apiKey: 'must-drop' },
     manualOverrides: [{
       id: 'override-legacy',
       scopeKey: 'store-1',
@@ -412,6 +414,7 @@ async function testDirectoryClassificationUpload() {
       ownBrandTerms: ['顾家'],
       ownProductTerms: ['护腰床垫'],
       competitorTerms: ['慕思'],
+      semantic: { enabled: true },
       manualOverrides: [{
         id: 'override-legacy',
         scopeKey: 'store-1',
@@ -846,6 +849,7 @@ async function testTeamVaultScopeDownloadMemberSwitchAndUnauthorizedLock() {
 }
 
 async function run() {
+  await testRepairedRemoteRunReplacesOnlyOlderLocal();
   await testEmbeddedNoop();
   await testLocalhostServerSyncEnabled();
   await testInitialOwnerSync();
@@ -864,3 +868,35 @@ run().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
+
+async function testRepairedRemoteRunReplacesOnlyOlderLocal() {
+  for (const difference of [-1000, 0, 1000]) {
+    const now = Date.now();
+    const local = makeRun('store-run-repair', now, '店铺');
+    const remote = makeRun(local.runId, now + difference, '店铺');
+    const imported = [];
+    const environment = createEnvironment({
+      origin: 'https://tool.example.com',
+      bridge: async message => {
+        if(message.action==='ping') return {connected:true,capabilities:['cloudSync']};
+        if(message.action==='getStorage') return {};
+        if(message.action==='listStoreRuns') return {runs:[local]};
+        if(message.action==='importStoreRun') { imported.push(message.payload.run); return {imported:true}; }
+        throw new Error('unexpected bridge action: '+message.action);
+      },
+      fetch: async input => {
+        const pathname=new URL(input).pathname;
+        if(pathname==='/api/session') return jsonResponse({role:'owner'});
+        if(pathname==='/api/vault') return jsonResponse({vault:null,revision:0});
+        if(pathname==='/api/directory') return jsonResponse({directory:null,revision:0});
+        if(pathname==='/api/runs') return jsonResponse({runs:[remote]});
+        if(pathname==='/api/runs/'+local.runId) return jsonResponse({run:remote});
+        throw new Error('unexpected request: '+pathname);
+      },
+    });
+    const result=await environment.windowObject.TaobaoCloudSync.ready;
+    assert.equal(result.ok,true);
+    assert.equal(imported.length,difference>0?1:0);
+    environment.windowObject.TaobaoCloudSync.stop();
+  }
+}

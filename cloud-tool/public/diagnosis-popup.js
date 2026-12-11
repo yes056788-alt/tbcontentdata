@@ -1122,19 +1122,16 @@
       指标: row.name,
       数值: row.valueText || '',
       状态: row.statusText,
-      来源或公式: row.sourceText || '',
       采集账号: row.accountText || '',
       数据日期: row.dateRangeText || '',
-      取值模式: row.modeText || '',
       更新时间: row.updatedAt || '',
-      备注: row.note || '',
     }));
     const workbook = XLSX.utils.book_new();
     const appendSheet = (platform, sheetName) => {
       const sheet = XLSX.utils.json_to_sheet(exportRows(platform));
       sheet['!cols'] = [
         { wch: 16 }, { wch: 22 }, { wch: 16 }, { wch: 10 },
-        { wch: 52 }, { wch: 30 }, { wch: 32 }, { wch: 16 }, { wch: 22 }, { wch: 28 },
+        { wch: 30 }, { wch: 32 }, { wch: 22 },
       ];
       XLSX.utils.book_append_sheet(workbook, sheet, sheetName);
     };
@@ -1775,33 +1772,18 @@
     }], [24, 34, 18, 16, 14, 18, 12, 30, 28, 28, 14, 14, 16, 14, 18, 22, 14, 16,
       16, 16, 16, 16, 16, 16, 14, 18, 16, 14, 14, 14, 18, 18, 18]);
 
-    const qualityRows = [{
-      记录类型: '质量汇总',
-      严重级别: analysis.quality && analysis.quality.decisionReady === true ? 'ready' : 'critical',
-      代码: 'decision_ready',
-      平台: '',
-      笔记ID: '',
-      内容: analysis.quality && analysis.quality.decisionReady === true
-        ? '三平台数据达到经营决策门槛'
-        : '三平台数据未达到经营决策门槛',
-    }];
-    safeRows(analysis.quality && analysis.quality.issues).forEach((issue) => qualityRows.push({
-      记录类型: '质量问题',
-      严重级别: issue.severity || '',
-      代码: issue.code || '',
-      平台: issue.platform || '',
-      笔记ID: issue.noteId || '',
-      内容: issue.message || '',
-    }));
-    safeRows(analysis.actions).forEach((action) => qualityRows.push({
-      记录类型: '行动建议',
-      严重级别: action.confidence || '',
-      代码: action.action || '',
-      平台: '',
-      笔记ID: action.noteId || '',
-      内容: safeRows(action.evidence).join('；'),
-    }));
-    appendDataSheet('小红书质量说明', qualityRows, [14, 14, 24, 14, 24, 72]);
+    const classificationRows = safeRows(safeObject(pgy.searchClassification).entries).map((entry) => {
+      const effective = safeObject(entry.effective || entry.automatic);
+      return {
+        搜索词: cellText(entry.normalizedKeyword),
+        实体分类: cellText(safeObject(effective.entity).label),
+        话题: cellText(safeRows(effective.topicTags).map(tag => tag.label).join('；')),
+        意图: cellText(safeRows(effective.intents).map(intent => intent.label).join('；')),
+        行业相关性: cellText(safeObject(effective.relevance).label),
+        置信度: cellNumber(effective.confidenceScore),
+      };
+    });
+    if (classificationRows.length) appendDataSheet('蒲公英搜索词分类', classificationRows, [32, 18, 28, 28, 18, 14]);
     XLSX.writeFile(workbook, '经营攻防内容诊断取数_' + new Date().toISOString().slice(0, 10) + '.xlsx');
   }
 

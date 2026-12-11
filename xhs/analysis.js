@@ -375,6 +375,9 @@
       );
       const fact = {
         noteId,
+        ...(array(source.sourceAccountIds).length ? { sourceAccountIds: array(source.sourceAccountIds),
+          brandUserId: source.brandUserId || null,
+          cooperationBusinessId: source.cooperationBusinessId || source.bizId || null } : {}),
         sourceKey: String(source.sourceKey || source.bizId || noteId),
         title: source.title == null ? String(source.noteTitle || '') : String(source.title),
         noteUrl: source.noteUrl == null ? null : String(source.noteUrl),
@@ -883,6 +886,7 @@
         ].every((value) => value !== null);
         rows.push({
           noteId,
+          sourceAccountIds: array(row.sourceAccountIds).length ? array(row.sourceAccountIds) : array(unit.sourceAccountIds),
           date,
           accountId: String(row.accountId || account.vSellerId || `advertiser-${account.advertiserId}`),
           accountName: account.name || null,
@@ -1690,6 +1694,264 @@
     return output;
   }
 
+  function reconcileManagementOverview(snapshot, adsComplete) {
+    const management = snapshot.management;
+    if (!isObject(management) || !isObject(management.costs) || !adsComplete ||
+        numberValue(management.costs.juguang) === null ||
+        (array(snapshot.selectedPlatforms).length && !snapshot.selectedPlatforms.includes('juguang'))) return;
+    const daily = snapshot.spotlight.daily;
+    // Missing source values must stay unknown; only a complete detail set can replace stale summaries.
+    const range = normalizedRange(snapshot.dateRange);
+    const expectedCount = numberValue(snapshot.spotlight.dailyCount);
+    if (!range.from || !range.to || range.from > range.to ||
+        (expectedCount !== null && expectedCount !== daily.length) ||
+        daily.some(row => !canonicalDate(row.date) || numberValue(row.spend) === null)) return;
+    const rows = daily.filter(row => dateInRange(row.date, snapshot.dateRange));
+    const money = value => Math.round((value + Number.EPSILON) * 100) / 100;
+    const spend = list => money(list.reduce((sum, row) => sum + numberValue(row.spend), 0));
+    const costs = management.costs;
+    if (Math.abs(spend(rows) - numberValue(costs.juguang)) > 0.01) return;
+    const overview = management.accountOverview = isObject(management.accountOverview) ? management.accountOverview : {};
+    const inside = rows.filter(row => row.taskStatus === 'in_task');
+    const outside = rows.filter(row => ['out_of_task', 'no_task'].includes(row.taskStatus));
+    const unknown = rows.filter(row => !['in_task', 'out_of_task', 'no_task'].includes(row.taskStatus));
+    const starComplete = snapshot.star.coverage === 'complete' && !array(snapshot.quality && snapshot.quality.issues)
+      .some(issue => issue.platform === 'adstar' && issue.severity === 'critical');
+    costs.juguang = spend(rows);
+    costs.total = numberValue(costs.partnership) === null ? null : money(numberValue(costs.partnership) + costs.juguang);
+    costs.juguangInTask = starComplete ? spend(inside) : null;
+    costs.juguangOutsideTask = starComplete ? spend(outside) : null;
+    costs.juguangUnknownTask = spend(unknown);
+    Object.assign(overview, {
+      totalSpend: costs.total, creatorSpend: costs.partnership, adSpend: costs.juguang,
+      taskAdSpend: costs.juguangInTask, outsideTaskAdSpend: costs.juguangOutsideTask,
+      unknownTaskAdSpend: costs.juguangUnknownTask,
+    });
+
+    const matching = snapshot.star.costMatching;
+    if (starComplete && matching && matching.store.coverage === 'complete' && matching.store.noteCount > 0) {
+      costs.starTaskAligned = matching.store.total;
+      overview.starAlignedSpend = costs.starTaskAligned;
+      for (const result of [management.starTaskResult, management.storeResult]) {
+        if (!isObject(result)) continue;
+        result.roi = ratio(result.gmv, costs.starTaskAligned);
+        if (isObject(result.metrics)) result.metrics.visitCost = ratio(costs.starTaskAligned, result.metrics.storeVisitUv);
+      }
+      for (const unit of [snapshot.star.store, snapshot.star.taskSummary]) {
+        if (unit && isObject(unit.metrics)) unit.metrics.visitCost = ratio(costs.starTaskAligned, unit.metrics.storeVisitUv);
+      }
+      overview.taskRoi = management.starTaskResult ? management.starTaskResult.roi : null;
+    }
+
+    const objectivesKnown = rows.every(row => ['direct', 'product_seeding'].includes(row.marketingObjective));
+    const directRows = rows.filter(row => row.marketingObjective === 'direct');
+    function directResult(key, selected, complete) {
+      if (!complete) return { result: null, roi: null, status: 'unavailable' };
+      const previous = isObject(management[key]) ? management[key] : {};
+      const sumConversion = field => selected.length && selected.every(row => row.conversion &&
+        row.conversion.observable === true && numberValue(row.conversion[field]) !== null)
+        ? selected.reduce((sum, row) => sum + numberValue(row.conversion[field]), 0) : null;
+      const result = {
+        ...previous, attributionBasis: 'conversion_time',
+        attributionWindowDays: numberValue(previous.attributionWindowDays) || 15,
+        spend: spend(selected), storeVisits: sumConversion('storeVisits'), orders: sumConversion('orders'),
+        gmv: sumConversion('gmv'),
+      };
+      result.roi = ratio(result.gmv, result.spend);
+      return { result, roi: result.roi,
+        status: !selected.length ? 'not_applicable' : result.roi === null ? 'unavailable' : 'available' };
+    }
+    const direct = directResult('directResult', directRows, objectivesKnown);
+    const outsideDirect = directResult('outsideDirectResult', outside.filter(row => row.marketingObjective === 'direct'),
+      objectivesKnown && starComplete && !unknown.some(row => row.marketingObjective === 'direct'));
+    management.directResult = direct.result;
+    management.outsideDirectResult = outsideDirect.result;
+    costs.outsideDirect = outsideDirect.result ? outsideDirect.result.spend : null;
+    Object.assign(overview, {
+      directRoi: direct.roi, directRoiStatus: direct.status,
+      outsideDirectRoi: outsideDirect.roi, outsideDirectRoiStatus: outsideDirect.status,
+    });
+  }
+
+  function reconcileStarCostMatching(input) {
+    const snapshot = JSON.parse(JSON.stringify(input));
+    const star = isObject(snapshot.star) ? snapshot.star : null;
+    if (!star || snapshot.notesOmitted === true || snapshot.pgy && snapshot.pgy.factsOmitted === true ||
+        snapshot.spotlight && snapshot.spotlight.dailyOmitted === true) return snapshot;
+    const notes = [...new Map(array(snapshot.notes).map(n => [String(n.noteId), n])).values()];
+    const orders = array(star.orders);
+    const projects = array(star.projects);
+    const issues = array(snapshot.quality && snapshot.quality.issues);
+    const platformComplete = name => !issues.some(i => i.platform === name && i.severity === 'critical') &&
+      (name !== 'pgy' || snapshot.pgy && snapshot.pgy.coverage === 'complete');
+    const creatorComplete = platformComplete('pgy');
+    const adsComplete = platformComplete('juguang') && Array.isArray(snapshot.spotlight && snapshot.spotlight.daily);
+    const money = value => Math.round((value + Number.EPSILON) * 100) / 100;
+    const creatorRows = new Map();
+    for (const fact of array(snapshot.pgy && snapshot.pgy.facts)) {
+      const id = String(fact.noteId || '');
+      const key = JSON.stringify([id, String(fact.sourceKey || id)]);
+      const cost = fact.costs || {};
+      const cooperation = numberValue(cost.cooperation), fee = numberValue(cost.platformFee);
+      const value = cooperation === null || fee === null ? null : money(cooperation + fee);
+      if (!creatorRows.has(key)) creatorRows.set(key, { id, value });
+      else if (creatorRows.get(key).value !== value) creatorRows.set(key, { id, value: null });
+    }
+    const creators = new Map();
+    for (const { id, value } of creatorRows.values()) {
+      if (!creators.has(id)) creators.set(id, { value: 0, incomplete: false });
+      const current = creators.get(id);
+      if (value === null) current.incomplete = true;
+      else current.value = money(current.value + value);
+    }
+    const advertising = new Map();
+    for (const row of array(snapshot.spotlight && snapshot.spotlight.daily)) {
+      if (!dateInRange(row.date, snapshot.dateRange)) continue;
+      const id = String(row.noteId || '');
+      const spend = numberValue(row.spend);
+      if (spend === null) continue;
+      advertising.set(id, money((advertising.get(id) || 0) + spend));
+    }
+    const facts = notes.map(note => {
+      const id = String(note.noteId);
+      const fromFacts = creators.get(id);
+      const observed = note.pgy && note.pgy.observedCosts;
+      const fallback = numberValue(observed && observed.total);
+      const creator = fromFacts ? fromFacts.value : fallback;
+      const creatorMissing = fromFacts ? fromFacts.incomplete : creator === null;
+      const ad = advertising.get(id) || 0;
+      const task = note.task || {};
+      const projectIds = new Set(array(task.projectIds).map(String));
+      const orderIds = new Set(array(task.orderIds).map(String));
+      const reportIds = new Set(array(task.reportOrderIds).map(String));
+      const candidates = orders.filter(order => (
+        (!projectIds.size || projectIds.has(String(order.projectId))) &&
+        (order.businessIdentityVerified !== false ? orderIds.has(String(order.id)) :
+          reportIds.has(String(order.reportOrderId)))
+      ));
+      const intervalMatches = candidates.filter(order => note.publishDate && order.startDate && order.endDate &&
+        note.publishDate >= order.startDate && note.publishDate <= order.endDate);
+      const owner = candidates.length === 1 ? candidates[0] : intervalMatches.length === 1 ? intervalMatches[0] : null;
+      const possibleProjects = new Set([...projectIds, ...candidates.map(o => String(o.projectId || '')).filter(Boolean)]);
+      const projectId = owner && owner.projectId != null ? String(owner.projectId) :
+        possibleProjects.size === 1 ? [...possibleProjects][0] : null;
+      return {
+        noteId: id, title: note.title || null,
+        orderId: owner ? String(owner.id) : null, projectId,
+        candidateOrderIds: candidates.map(o => String(o.id)),
+        candidateProjectIds: [...possibleProjects],
+        creator: creator === null ? 0 : creator, advertising: ad,
+        total: money((creator === null ? 0 : creator) + ad),
+        creatorMissing,
+        coverage: creatorComplete && adsComplete && !creatorMissing ? 'complete' : 'partial',
+      };
+    });
+    const summarize = rows => ({
+      noteCount: rows.length,
+      creator: money(rows.reduce((n, r) => n + r.creator, 0)),
+      advertising: money(rows.reduce((n, r) => n + r.advertising, 0)),
+      total: money(rows.reduce((n, r) => n + r.total, 0)),
+      missingCreatorNoteCount: rows.filter(r => r.creatorMissing).length,
+      coverage: creatorComplete && adsComplete && rows.every(r => r.coverage === 'complete') ? 'complete' : 'partial',
+    });
+    const orderCosts = orders.map(order => {
+      const id = String(order.id);
+      const allocated = facts.filter(n => n.orderId === id);
+      const pending = facts.filter(n => !n.orderId && n.candidateOrderIds.includes(id));
+      return {
+        id, name: order.name || id, projectId: order.projectId || null,
+        businessIdentityVerified: order.businessIdentityVerified !== false,
+        ...summarize(allocated), unallocatedNoteCount: pending.length,
+        coverage: pending.length ? 'partial' : summarize(allocated).coverage,
+      };
+    });
+    const projectCosts = projects.map(project => {
+      const id = String(project.id);
+      const pending = facts.filter(n => !n.projectId && n.candidateProjectIds.includes(id));
+      return { id, name: project.name || id, ...summarize(facts.filter(n => n.projectId === id)),
+        unallocatedNoteCount: pending.length,
+        coverage: pending.length ? 'partial' : summarize(facts.filter(n => n.projectId === id)).coverage };
+    });
+    const relevantReportOrders = orders.filter(o => o.source === 'project_report' &&
+      facts.some(n => n.candidateOrderIds.includes(String(o.id))));
+    const unusedReportOrderCount = orders.filter(o => o.source === 'project_report').length - relevantReportOrders.length;
+    const updateIssues = list => {
+      const result = array(list).filter(i => !['adstar_report_order_unverified','adstar_report_order_unused'].includes(i.code));
+      if (relevantReportOrders.length) result.push({
+        severity: 'critical', code: 'adstar_report_order_unverified', platform: 'adstar',
+        count: relevantReportOrders.length,
+        message: '部分笔记只有项目报表订单关系；已计算可匹配花费，业务订单身份仍待核对。',
+      });
+      if (unusedReportOrderCount) result.push({
+        severity: 'info', code: 'adstar_report_order_unused', platform: 'adstar', count: unusedReportOrderCount,
+        message: '这些项目报表订单未参与本期笔记归属，不再单独阻断成本匹配；未将其推定为已验证业务订单。',
+      });
+      return result;
+    };
+    star.coverageIssues = updateIssues(star.coverageIssues);
+    if (snapshot.quality) {
+      snapshot.quality.issues = updateIssues(snapshot.quality.issues);
+      snapshot.quality.decisionReady = !snapshot.quality.issues.some(i => i.severity === 'critical');
+    }
+    star.costMatching = {
+      schemaVersion: 1, basis: 'note_creator_all_time_plus_report_period_ads',
+      dateRange: snapshot.dateRange, creatorCoverage: creatorComplete ? 'complete' : 'partial',
+      advertisingCoverage: adsComplete ? 'complete' : 'partial',
+      store: summarize(facts), projects: projectCosts, orders: orderCosts, notes: facts,
+      unassignedOrders: summarize(facts.filter(n => !n.orderId)),
+      unassignedProjects: summarize(facts.filter(n => !n.projectId)), unusedReportOrderCount,
+    };
+    // Canonical report cards use the same complete note-matched denominator.
+    // Keep task-period advertising separate from all report-period advertising.
+    const inTaskAds = new Map();
+    for (const row of array(snapshot.spotlight && snapshot.spotlight.daily)) {
+      if (row.taskStatus !== 'in_task' || !dateInRange(row.date, snapshot.dateRange)) continue;
+      const id = String(row.noteId || '');
+      inTaskAds.set(id, money((inTaskAds.get(id) || 0) + numberOrZero(row.spend)));
+    }
+    const matchedCosts = rows => {
+      const sum = summarize(rows);
+      if (sum.coverage !== 'complete') return null;
+      return { creator: sum.creator, advertising: sum.advertising, total: sum.total,
+        adInTask: rows.some(r => {
+          const note = notes.find(n => String(n.noteId) === r.noteId);
+          return note && note.juguang && note.juguang.alignmentCoverage !== 'complete';
+        }) ? null : money(rows.reduce((n, r) => n + (inTaskAds.get(r.noteId) || 0), 0)) };
+    };
+    const updateUnit = (unit, rows, pending) => {
+      if (!unit || pending || unit.businessIdentityVerified === false) return;
+      const costs = matchedCosts(rows);
+      if (!costs) return;
+      unit.costs = costs;unit.costCoverage = 'complete';
+      for (const note of array(unit.notes)) {
+        const fact = rows.find(r => r.noteId === String(note.noteId));
+        if (fact) note.costs = matchedCosts([fact]);
+      }
+    };
+    for (const order of orders) updateUnit(order, facts.filter(n => n.orderId === String(order.id)),
+      orderCosts.find(o => o.id === String(order.id)).unallocatedNoteCount);
+    for (const project of projects) {
+      updateUnit(project, facts.filter(n => n.projectId === String(project.id)),
+        projectCosts.find(p => p.id === String(project.id)).unallocatedNoteCount);
+      for (const order of array(project.orders)) {
+        const match = orderCosts.find(o => o.id === String(order.id));
+        if (match) updateUnit(order, facts.filter(n => n.orderId === String(order.id)), match.unallocatedNoteCount);
+      }
+    }
+    if (star.store && matchedCosts(facts)) {
+      star.store.costs = matchedCosts(facts);
+      star.store.storeRoi = ratio(star.store.metrics && star.store.metrics.gmv, star.store.costs.total);
+      star.store.taskRoi = ratio(star.store.metrics && star.store.metrics.seededProductGmv, star.store.costs.total);
+    }
+    if (star.taskSummary && !facts.some(n => !n.orderId) &&
+        !relevantReportOrders.length && matchedCosts(facts)) {
+      star.taskSummary.costs = matchedCosts(facts);
+      star.taskSummary.roi = ratio(star.taskSummary.gmv, star.taskSummary.costs.total);
+    }
+    reconcileManagementOverview(snapshot, adsComplete);
+    return snapshot;
+  }
+
   function createXhsAnalysisSnapshot(input) {
     const source = isObject(input) ? input : {};
     const generatedAt = source.generatedAt || new Date().toISOString();
@@ -1841,6 +2103,7 @@
       asOf: reportAsOf,
       dateRange: contract.sanitizeSensitiveData(source.dateRange || null),
       accounts: accountMetadata({ pgy, juguang, adstar }, generatedAt),
+      sourceAccounts: contract.sanitizeSensitiveData(source.sourceAccounts || []),
       pgy: pgyReport,
       management: {
         noteCount: useAdstar ? notes.length : null,
@@ -1945,7 +2208,7 @@
       actions,
       notes,
     };
-    return contract.sanitizeSensitiveData(snapshot);
+    return contract.sanitizeSensitiveData(reconcileStarCostMatching(snapshot));
   }
 
   return Object.freeze({
@@ -1953,6 +2216,7 @@
     STAR_METRIC_MAP,
     canonicalDate,
     createXhsAnalysisSnapshot,
+    reconcileStarCostMatching,
     mergeIntervals,
   });
 });

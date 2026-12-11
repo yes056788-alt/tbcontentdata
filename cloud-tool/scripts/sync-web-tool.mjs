@@ -183,6 +183,7 @@ async function buildExtensionPackage() {
     "xhs/quality.js",
     "xhs/identity.js",
     "xhs/account-login.js",
+    "xhs/multi-account.js",
     "xhs/collector-core.js",
     "xhs/local-cache.js",
     "xhs/page-client.js",

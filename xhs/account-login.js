@@ -218,9 +218,20 @@
       .find((item) => cleanText(item && item.id, 100) === storeId);
     if (!store) throw new Error('账号库中未找到所选店铺。');
 
+    const binding = store.credentialBindings || {};
+    const xhsIds = Array.isArray(binding.xiaohongshuAccountIds)
+      ? binding.xiaohongshuAccountIds : binding.xiaohongshuAccountId ? [binding.xiaohongshuAccountId] : [];
+    if (requested.xiaohongshu && (!xhsIds.length || xhsIds.length > 500 ||
+        xhsIds.some(id => typeof id !== 'string' || !id || id.length > 100) || new Set(xhsIds).size !== xhsIds.length)) {
+      throw new Error('小红书登录账号列表无效，请在账号库设置参与取数的账号。');
+    }
+    const xiaohongshuAccounts = requested.xiaohongshu ? xhsIds.map(id => resolveBoundAccount(vault, {
+      ...store, credentialBindings: { ...binding, xiaohongshuAccountId: id },
+    }, 'xiaohongshu')) : [];
     const accounts = {
       taobao: requested.taobao ? resolveBoundAccount(vault, store, 'taobao') : null,
-      xiaohongshu: requested.xiaohongshu ? resolveBoundAccount(vault, store, 'xiaohongshu') : null,
+      xiaohongshu: xiaohongshuAccounts[0] || null,
+      xiaohongshuAccounts,
     };
     const routes = {};
     requested.platforms.forEach((platform) => {

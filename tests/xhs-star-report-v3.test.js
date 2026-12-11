@@ -22,6 +22,7 @@ function createReportHarness() {
     buildXhsStarNotes,
     buildXhsUnassignedNotes,
     buildXhsNotesTable,
+    buildXhsMatchedCosts,
     setState(value) {
       xhsAnalysis = value && typeof value === 'object' ? value : null;
     },

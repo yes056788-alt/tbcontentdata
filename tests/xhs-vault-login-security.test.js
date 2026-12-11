@@ -93,6 +93,31 @@ function createPreexistingSessionHarness(platform, kind) {
   return { context, submitCount: () => submitCount };
 }
 
+test('SSO redirect without this task credential submission cannot establish a vault session', async () => {
+  const harness = createPreexistingSessionHarness('pgy', 'loggedIn');
+  harness.context.confirmXhsPlatformSession = async () => null;
+  harness.context.submitXhsPasswordLogin = async () => ({ tabId: 301, platform: 'pgy', state: 'loggedIn' });
+  const coordinator = { established: false, credentialSubmission: null };
+  await assert.rejects(harness.context.ensureXhsPlatformSessionUnderTest('pgy', {}, {
+    allowExistingSession: false, taskSessionCoordinator: coordinator,
+  }), { code: 'XHS_EXISTING_SESSION_UNVERIFIED' });
+  assert.equal(coordinator.established, false);
+});
+
+test('SSO established by the sibling credential submission retains explicit task reuse proof', async () => {
+  const harness = createPreexistingSessionHarness('pgy', 'loggedIn');
+  const coordinator = { established: false, credentialSubmission: null };
+  harness.context.confirmXhsPlatformSession = async () => null;
+  harness.context.submitXhsPasswordLogin = async () => {
+    coordinator.established = true;
+    return { tabId: 301, platform: 'pgy', state: 'loggedIn' };
+  };
+  const result = await harness.context.ensureXhsPlatformSessionUnderTest('pgy', {}, {
+    allowExistingSession: false, taskSessionCoordinator: coordinator,
+  });
+  assert.equal(result.taskSessionReused, true);
+});
+
 for (const scenario of [
   { platform: 'pgy', kind: 'loggedIn', name: '蒲公英 loggedIn' },
   { platform: 'juguang', kind: 'productReady', name: '聚光 productReady' },
@@ -301,7 +326,7 @@ function createVerificationResumeHarness(loginOrigin) {
         );
         throw error;
       }
-      return { tabId: Number(tabId), platform: selectedPlatform, state: 'loggedIn' };
+      return { tabId: Number(tabId), platform: selectedPlatform, state: 'loggedIn', credentialSubmitted: true };
     },
     async waitForProjectVerification(error) {
       verificationTabIds.push(Number(error && error.tabId));

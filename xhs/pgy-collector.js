@@ -594,7 +594,9 @@
     let duplicateSourceCount = 0;
     for (const note of notes) {
       const noteId = String(note && note.noteId || '');
-      const sourceKey = String(note && note.sourceKey || noteId);
+      // Source keys identify cooperation orders, which may contain distinct notes.
+      // Apply the tuple here so existing normalized cache pages work as well.
+      const sourceKey = JSON.stringify([String(note && note.sourceKey || noteId), noteId]);
       if (sourceKeys.has(sourceKey)) duplicateSourceCount += 1;
       sourceKeys.add(sourceKey);
       if (noteId) noteIds.add(noteId);
@@ -629,9 +631,17 @@
       });
     }
     if (duplicateSourceCount > 0) {
-      issues.push({ code: 'duplicate_source_row', count: duplicateSourceCount });
+      issues.push({
+        code: 'duplicate_source_row',
+        count: duplicateSourceCount,
+        message: `${duplicateSourceCount} 条蒲公英明细同时具有相同的合作单与笔记 ID，` +
+          '无法确认是否为接口重放，未将该批数据声明为完整。',
+      });
     } else if (duplicateCount > 0) {
-      issues.push({ code: 'duplicate_note_id', count: duplicateCount });
+      issues.push({
+        code: 'duplicate_note_id', count: duplicateCount,
+        message: `${duplicateCount} 条蒲公英笔记 ID 重复，需核对合作记录后确认数据完整性。`,
+      });
     }
     if (expectedCount != null && expectedCount !== receivedCount) {
       issues.push({ code: 'row_count_mismatch', expected: expectedCount, actual: receivedCount });

@@ -402,7 +402,7 @@ test('overlapsDateRange includes overlaps, excludes disjoint units, and conserva
   assert.equal(overlapsDateRange({ projectName: '虚构缺日期项目' }, DATE_RANGE), true);
 });
 
-test('collects complete lists and all required nested data only for date-related projects and orders', async () => {
+test('retains all order identities while date-scoping their project and order reports', async () => {
   const pageClient = createFakePageClient();
   const result = await createCollector(pageClient).collect(collectionOptions());
 
@@ -422,11 +422,11 @@ test('collects complete lists and all required nested data only for date-related
   const orderUnits = result.nested.filter((unit) => unit.type === 'order');
   assert.deepEqual(
     projectUnits.map((unit) => unit.id),
-    ['fictional-project-001', 'fictional-project-no-date']
+    ['fictional-project-001', 'fictional-project-outside', 'fictional-project-no-date']
   );
   assert.deepEqual(
     orderUnits.map((unit) => unit.id),
-    ['fictional-order-001', 'fictional-order-no-date']
+    ['fictional-order-001', 'fictional-order-outside', 'fictional-order-no-date']
   );
   assert.ok(projectUnits.every((unit) => (
     unit.status === 'complete' &&
@@ -451,6 +451,7 @@ test('collects complete lists and all required nested data only for date-related
     result.contentRows.map((row) => ({ contentId: row.contentId, noteId: row.noteId })),
     [
       { contentId: 'fictional-note-001', noteId: 'fictional-note-001' },
+      { contentId: 'fictional-note-for-fictional-order-outside', noteId: 'fictional-note-for-fictional-order-outside' },
       { contentId: 'fictional-note-002', noteId: 'fictional-note-002' },
     ]
   );
@@ -465,11 +466,11 @@ test('collects complete lists and all required nested data only for date-related
   );
   assert.deepEqual(
     result.excluded.projects.map((item) => item.id),
-    ['fictional-project-outside']
+    []
   );
   assert.deepEqual(
     result.excluded.orders.map((item) => item.id),
-    ['fictional-order-outside']
+    []
   );
 
   const projectListPages = pageClient.calls
@@ -485,7 +486,12 @@ test('collects complete lists and all required nested data only for date-related
     call.endpoint.startsWith('reports.') &&
     ['fictional-project-outside', 'fictional-order-outside'].includes(unitId(call.payload))
   ));
-  assert.deepEqual(excludedNestedCalls, []);
+  assert.ok(excludedNestedCalls.length > 0,
+    'retain out-of-business-window order identity and request effects in the selected report period');
+  for (const call of excludedNestedCalls) {
+    assert.ok(JSON.stringify(call.payload).includes(DATE_RANGE.from));
+    assert.ok(JSON.stringify(call.payload).includes(DATE_RANGE.to));
+  }
 });
 
 test('collects Star tasks with the default four-way limit while preserving task order', async () => {

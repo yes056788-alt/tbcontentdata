@@ -360,7 +360,7 @@ test('merges three sources by noteId and aggregates multi-cooperation and multi-
     partnership: 165,
     juguang: 100,
     total: 265,
-    starTaskAligned: 215,
+    starTaskAligned: 265,
     outsideDirect: 20,
     juguangInTask: 50,
     juguangOutsideTask: 50,

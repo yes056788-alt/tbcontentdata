@@ -357,18 +357,54 @@
     return null;
   }
 
-  async function ensureTrafficThirtyDayMode() {
-    let context = getDateContext();
-    const initialPageText = normalizeText(document.body && (document.body.innerText || document.body.textContent));
-    const initialMetricsReady = initialPageText.includes('较前30日') || initialPageText.includes('较前30天');
-    if (
-      context.dateMode === 'last30' &&
-      canonicalDateRange(context) &&
-      initialMetricsReady
-    ) {
-      return context;
-    }
+  function trafficDateRangeReady(context, expectedRange) {
+    const range = canonicalDateRange(context);
+    if (context.dateMode !== 'last30' || dateModeFromDateRange(range) !== 'last30') return false;
+    if (expectedRange && range !== expectedRange) return false;
+    const visibleRange = canonicalDateRange({ visibleRange: context.visibleRange });
+    return !visibleRange || visibleRange === range;
+  }
 
+  function isTrafficDataLoading() {
+    return Array.from(document.querySelectorAll(
+      '[aria-busy="true"],.ant-spin-spinning,.ant-skeleton,.next-loading-tip,' +
+      '.next-loading-indicator,.next-loading-mask,[class*="loading-mask"],[class*="loadingMask"]'
+    )).some((element) => isVisible(element) &&
+      !element.closest('#' + PANEL_ID + ', #' + BUTTON_ID));
+  }
+
+  async function waitForStableTrafficMetrics(readMetrics, expectedRange, deadline) {
+    const startedAt = Date.now();
+    const expiresAt = Math.min(startedAt + 30000, deadline || Infinity);
+    let lastSignature = '';
+    let stableSince = 0;
+    while (Date.now() < expiresAt) {
+      await sleep(300);
+      const dateContext = getDateContext();
+      const metrics = trafficDateRangeReady(dateContext, expectedRange) && !isTrafficDataLoading()
+        ? readMetrics() : null;
+      if (!metrics || !Object.values(metrics).every((metric) =>
+        metric && Number.isFinite(metric.value) && metric.value >= 0)) {
+        lastSignature = '';
+        stableSince = 0;
+        continue;
+      }
+      const signature = canonicalDateRange(dateContext) + '|' +
+        Object.values(metrics).map((metric) => metric.value + ':' + metric.text).join('|');
+      if (signature !== lastSignature) {
+        lastSignature = signature;
+        stableSince = Date.now();
+      }
+      // 日期标签会先更新、旧值可能暂留；至少观察4秒，并要求指标连续稳定2.5秒。
+      if (Date.now() - startedAt >= 4000 && Date.now() - stableSince >= 2500) {
+        return { dateContext, metrics };
+      }
+    }
+    throw new Error('生意参谋30天页面稳定等待超时：日期、加载状态或指标仍在变化，已停止本次取数。');
+  }
+
+  async function ensureTrafficThirtyDayMode(deadline) {
+    let context = getDateContext();
     if (context.dateMode !== 'last30') {
       const target = await waitForTrafficThirtyDayTarget(20000);
       if (!target) throw new Error('未找到流量页日期工具条中的“30天”按钮。');
@@ -377,25 +413,11 @@
       }
     }
 
-    const startedAt = Date.now();
-    let lastRange = '';
-    let stableMatches = 0;
-    while (Date.now() - startedAt < 15000) {
-      await sleep(320);
-      context = getDateContext();
-      const range = canonicalDateRange(context);
-      const pageText = normalizeText(document.body && (document.body.innerText || document.body.textContent));
-      const metricsUseThirtyDayPeriod = pageText.includes('较前30日') || pageText.includes('较前30天');
-      if (context.dateMode !== 'last30' || !range || !metricsUseThirtyDayPeriod) {
-        lastRange = '';
-        stableMatches = 0;
-        continue;
-      }
-      stableMatches = range === lastRange ? stableMatches + 1 : 1;
-      lastRange = range;
-      if (stableMatches >= 3) return context;
-    }
-    throw new Error('点击“30天”后流量页日期未完成切换，请等待页面稳定后重试。');
+    const stable = await waitForStableTrafficMetrics(() => {
+      const storeVisitors = getStoreSummaryCards().map(readThirtyDayStoreSummaryMetric).find(Boolean);
+      return storeVisitors ? { storeVisitors } : null;
+    }, '', deadline);
+    return stable.dateContext;
   }
 
   function getDateContext() {
@@ -945,7 +967,7 @@
         if (seen.has(card)) continue;
         seen.add(card);
         const text = getElementText(card);
-        const value = numberAfterLabel(card.innerText || card.textContent || '', labels);
+        const value = numberAfterLabel(text.split(/较前30[日天]/)[0], labels);
         if (!isVisible(card) || !hasThirtyDayComparison(text) || !Number.isFinite(value)) continue;
         cards.push({ value, card, text });
       }
@@ -962,45 +984,32 @@
     const text = getElementText(summaryCard);
     if (!hasThirtyDayComparison(text)) return null;
     const value = numberAfterLabel(
-      summaryCard.innerText || summaryCard.textContent || '',
+      text.split(/较前30[日天]/)[0],
       ['访问店铺访客数', '访问店铺']
     );
     return Number.isFinite(value) ? { value, card: summaryCard, text } : null;
   }
 
-  async function ensureStoreVisitorMetrics() {
-    const summaryCards = getStoreSummaryCards();
-    if (!summaryCards.length) {
+  async function ensureStoreVisitorMetrics(expectedRange, deadline) {
+    const summaryCard = getStoreSummaryCards()[0];
+    if (!summaryCard) {
       throw new Error('未找到顶部“访问店铺 / 访客数”汇总卡。');
     }
-    for (const summaryCard of summaryCards) {
-      const storeVisitors = readThirtyDayStoreSummaryMetric(summaryCard);
-      if (!storeVisitors) continue;
-      triggerCardClick(summaryCard);
-      const startedAt = Date.now();
-      let lastSignature = '';
-      let stableMatches = 0;
-      while (Date.now() - startedAt < 8000) {
-        await sleep(180);
-        const dateContext = getDateContext();
-        const shortVideoVisitors = readThirtyDayMetricCard(['短视频访客数']);
-        if (dateContext.dateMode !== 'last30' || !shortVideoVisitors) {
-          lastSignature = '';
-          stableMatches = 0;
-          continue;
-        }
-        const signature = storeVisitors.value + '|' + shortVideoVisitors.value;
-        stableMatches = signature === lastSignature ? stableMatches + 1 : 1;
-        lastSignature = signature;
-        if (stableMatches >= 3) return { storeVisitors, shortVideoVisitors };
-      }
-    }
-    throw new Error('点击顶部访问店铺汇总卡后，未能从30天指标卡读取“短视频访客数”。');
+    triggerCardClick(summaryCard);
+    const stable = await waitForStableTrafficMetrics(() => {
+      // React可能替换卡片节点，必须每次重新定位并读取汇总数值。
+      const storeVisitors = getStoreSummaryCards().map(readThirtyDayStoreSummaryMetric).find(Boolean);
+      const shortVideoVisitors = readThirtyDayMetricCard(['短视频访客数']);
+      return storeVisitors && shortVideoVisitors ? { storeVisitors, shortVideoVisitors } : null;
+    }, expectedRange, deadline);
+    return stable.metrics;
   }
 
   function readProductVisitorsFromMetricCards(minimumValue) {
     for (const card of getProductVisitorMetricCards()) {
-      const value = numberAfterLabel(card.innerText || card.textContent || '', ['商品访客数']);
+      const text = getElementText(card);
+      if (!isVisible(card) || !hasThirtyDayComparison(text)) continue;
+      const value = numberAfterLabel(text.split(/较前30[日天]/)[0], ['商品访客数']);
       if (Number.isFinite(value) && (!Number.isFinite(minimumValue) || value >= minimumValue)) {
         return { value, card, text: getElementText(card) };
       }
@@ -1008,40 +1017,26 @@
     return null;
   }
 
-  async function revealProductVisitorMetrics() {
-    const existing = readMetric(['商品微详情访客数']);
-    if (existing) {
-      const product = readProductVisitorsFromMetricCards(existing.value);
-      if (product) return { productVisitors: product, microDetailVisitors: existing };
-    }
-
-    const summaryCards = getProductSummaryCards();
-    if (!summaryCards.length) {
+  async function revealProductVisitorMetrics(expectedRange, deadline) {
+    const summaryCard = getProductSummaryCards()[0];
+    if (!summaryCard) {
       throw new Error('未找到顶部“访问商品 / 商品访客数”汇总卡。');
     }
-    for (const summaryCard of summaryCards) {
-      const summaryValue = numberAfterLabel(
-        summaryCard.innerText || summaryCard.textContent || '',
-        ['商品访客数']
-      );
-      triggerCardClick(summaryCard);
-
-      const startedAt = Date.now();
-      while (Date.now() - startedAt < 5000) {
-        await sleep(180);
-        const revealed = readMetric(['商品微详情访客数']);
-        if (!revealed) continue;
-        const product = readProductVisitorsFromMetricCards(revealed.value);
-        if (product) return { productVisitors: product, microDetailVisitors: revealed };
-        if (Number.isFinite(summaryValue) && summaryValue >= revealed.value) {
-          return {
-            productVisitors: { value: summaryValue, text: getElementText(summaryCard) },
-            microDetailVisitors: revealed,
-          };
-        }
+    triggerCardClick(summaryCard);
+    const stable = await waitForStableTrafficMetrics(() => {
+      const microDetailVisitors = readThirtyDayMetricCard(['商品微详情访客数']);
+      if (!microDetailVisitors) return null;
+      let productVisitors = readProductVisitorsFromMetricCards(microDetailVisitors.value);
+      if (!productVisitors) {
+        const currentCard = getProductSummaryCards()[0];
+        const text = currentCard && getElementText(currentCard);
+        const value = text && hasThirtyDayComparison(text)
+          ? numberAfterLabel(text.split(/较前30[日天]/)[0], ['商品访客数']) : null;
+        if (Number.isFinite(value) && value >= microDetailVisitors.value) productVisitors = { value, text };
       }
-    }
-    throw new Error('点击顶部商品访客汇总卡后，未能读取下方商品微详情访客数。');
+      return productVisitors ? { productVisitors, microDetailVisitors } : null;
+    }, expectedRange, deadline);
+    return stable.metrics;
   }
 
   function readContentTotals() {
@@ -2783,20 +2778,25 @@
   }
 
   async function runTrafficDiagnosis(options) {
-    const dateContext = await ensureTrafficThirtyDayMode();
-    if (!canonicalDateRange(dateContext)) {
+    const deadline = Date.now() + 90000;
+    const dateContext = await ensureTrafficThirtyDayMode(deadline);
+    const expectedRange = canonicalDateRange(dateContext);
+    if (!trafficDateRangeReady(dateContext, expectedRange)) {
       throw new Error('未能识别流量页30天日期范围，请等待页面日期和指标加载完成。');
     }
-    const storeMetrics = await ensureStoreVisitorMetrics();
+    let storeMetrics = await ensureStoreVisitorMetrics(expectedRange, deadline);
     let productMetrics;
-    try {
-      productMetrics = await revealProductVisitorMetrics();
-    } finally {
-      try {
-        await ensureStoreVisitorMetrics();
-      } catch (error) {
-        console.warn(PREFIX, '恢复访问店铺指标视图失败:', error);
-      }
+    let consistent = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      productMetrics = await revealProductVisitorMetrics(expectedRange, deadline);
+      const confirmed = await ensureStoreVisitorMetrics(expectedRange, deadline);
+      consistent = ['storeVisitors', 'shortVideoVisitors'].every((key) =>
+        confirmed[key].value === storeMetrics[key].value);
+      storeMetrics = confirmed;
+      if (consistent) break;
+    }
+    if (!consistent) {
+      throw new Error('生意参谋30天页面稳定校验失败：切换指标期间访客数仍在更新，未保存本次数据。');
     }
     const productVisitors = productMetrics.productVisitors;
     const microDetailVisitors = productMetrics.microDetailVisitors;
@@ -2815,6 +2815,9 @@
       if (!sameDateContext(dateContext, cache.dateContext)) {
         throw new Error('自动对齐后两个页面日期仍不一致，已停止计算。');
       }
+    }
+    if (!trafficDateRangeReady(getDateContext(), expectedRange) || isTrafficDataLoading()) {
+      throw new Error('生意参谋30天页面稳定校验失败：保存前日期或加载状态发生变化，未保存本次数据。');
     }
     const trafficSnapshot = {
       savedAt: Date.now(),

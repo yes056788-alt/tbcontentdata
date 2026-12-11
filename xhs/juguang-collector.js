@@ -75,6 +75,13 @@
     return error;
   }
 
+  function isRequestFailure(error) {
+    if (!error || error.schemaInvalid) return false;
+    if (/^(?:XHS_PAGE_|JUGUANG_(?:TIMEOUT|NETWORK_ERROR|API_ERROR))/.test(String(error.code || ''))) return true;
+    return /timeout|timed out|network|receiving end does not exist|message (?:port|channel) closed/i
+      .test(String(error.message || error));
+  }
+
   function unsupportedColumnNames(value) {
     const names = (Array.isArray(value) ? value : []).map((item) => {
       if (typeof item === 'string') return item.trim();
@@ -447,7 +454,9 @@
 
       const normalizedInitial = accountTools.normalizeListedAccount(initial);
       const canonicalInitial = discovered.find((account) => (
-        normalizedInitial.vSellerId && String(account.vSellerId || '') === String(normalizedInitial.vSellerId)
+        normalizedInitial.vSellerId && String(account.vSellerId || '') === String(normalizedInitial.vSellerId) &&
+        Number(account.advertiserId) === Number(normalizedInitial.advertiserId) &&
+        Number(account.accountType) === Number(normalizedInitial.accountType)
       )) || discovered.find((account) => (
         Number(account.advertiserId) === Number(normalizedInitial.advertiserId) &&
         Number(account.accountType) === Number(normalizedInitial.accountType)
@@ -495,6 +504,7 @@
       let result;
       let lastTotal = null;
       let unsupportedColumns = [];
+      const pageAttempts = new Map();
       try {
         result = await collectorCore.collectPaginated({
           cache: settings.cache,
@@ -503,9 +513,13 @@
           maxPages: context.maxPages,
           retry,
           signal: context.signal,
-          fetchPage: (page) => requestGuardedReport(context, account, reportBody(context, {
-            ...overrides, pageNum: page,
-          }), guarded),
+          fetchPage: (page) => {
+            const attempt = (pageAttempts.get(page) || 0) + 1;
+            pageAttempts.set(page, attempt);
+            return requestGuardedReport(context, account, reportBody(context, {
+              ...overrides, pageNum: page,
+            }), guarded || attempt > 1);
+          },
           parsePage(response, page) {
             const parsed = parseJuguangPage(response, page);
             assertFeeSupported(dataset, parsed.unsupportedColumns);
@@ -680,9 +694,18 @@
       }
 
       try {
-        const response = await requestGuardedReport(context, account, reportBody(context, {
-          dataSource: 'account', columns: ACCOUNT_COLUMNS, pageSize: 1, timeUnit: 'SUMMARY',
-        }), guarded);
+        const response = await collectorCore.withRetry(async (attempt) => {
+          try {
+            // A timed-out page transition can finish late. Recheck identity on
+            // both sides of any replay before accepting account spend.
+            return await requestGuardedReport(context, account, reportBody(context, {
+              dataSource: 'account', columns: ACCOUNT_COLUMNS, pageSize: 1, timeUnit: 'SUMMARY',
+            }), guarded || attempt > 1);
+          } catch (error) {
+            if (error && typeof error === 'object' && !isRequestFailure(error)) error.retryable = false;
+            throw error;
+          }
+        }, Object.assign({}, retry, { signal: context.signal }));
         const parsed = parseJuguangPage(response, 1);
         output.accountSummary = parsed.totalData;
         hasUnsupportedColumns = recordUnsupportedColumns(
@@ -745,9 +768,13 @@
         rethrowAbort(error, context.signal);
         const identityDrift = error && error.code === 'JUGUANG_ACCOUNT_IDENTITY_DRIFT';
         if (throwIdentityDrift && identityDrift) throw error;
-        output.schemaValid = identityDrift;
+        const requestFailure = isRequestFailure(error);
+        output.schemaValid = identityDrift || requestFailure;
         output.errors.push(errorRecord(error, {
-          code: identityDrift ? 'account_identity_mismatch' : 'report_schema_invalid',
+          code: identityDrift ? 'account_identity_mismatch'
+            : requestFailure ? 'report_request_failed' : 'report_schema_invalid',
+          causeCode: error && error.code || null,
+          retryable: requestFailure && error.retryable !== false,
         }));
         output.status = 'failed';
       }

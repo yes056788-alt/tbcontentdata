@@ -1119,7 +1119,10 @@
         return failedResult(context, error, startedAt);
       }
 
-      const relevantOrders = ordersList.items.filter((order) => overlapsDateRange(order, context.dateRange));
+      // Keep order identities even when their business window is outside the
+      // selected report period. Period effects and costs may still reference
+      // those notes; every nested report is independently date-scoped below.
+      const relevantOrders = ordersList.items;
       const relevantProjectIds = new Set(relevantOrders.map((order) => order.projectId).filter(Boolean));
       const relevantProjects = projectsList.items.filter((project) => (
         relevantProjectIds.has(projectId(project)) ||

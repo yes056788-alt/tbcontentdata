@@ -3,6 +3,7 @@
 importScripts(
   'xhs/contract.js',
   'xhs/account-login.js',
+  'xhs/multi-account.js',
   'xhs/quality.js',
   'xhs/identity.js',
   'xhs/local-cache.js',
@@ -584,10 +585,8 @@ async function runDmpCrowdPresetAction(tabId, action, payload) {
         const candidate = normalizedCrowdName(crowdNameOf(crowd));
         if (!target || !candidate) return 0;
         if (candidate === target) return 100;
+        if (target.includes('小红书') && target.includes('进店')) return 0;
         if (candidate.startsWith(target) || candidate.endsWith(target)) return 90;
-        if (target.includes('小红书') && target.includes('进店')) {
-          return candidate.includes('小红书') && candidate.includes('进店') ? 80 : 0;
-        }
         if (target.includes('小红书') && target.includes('内容')) {
           return candidate.includes('小红书') && candidate.includes('内容') && !candidate.includes('进店')
             ? 80
@@ -604,11 +603,33 @@ async function runDmpCrowdPresetAction(tabId, action, payload) {
         return 0;
       }
 
-      function crowdForRequestedName(requestedName) {
+      function portraitMatchScore(requestedName, crowd) {
+        const target = normalizedCrowdName(requestedName);
+        const candidate = normalizedCrowdName(crowdNameOf(crowd));
+        const window = candidate.match(/(?:近)?(\d+)(?:日|天)$/);
+        const base = window ? candidate.slice(0, window.index) : candidate;
+        if (base === target && (!window || ['15', '30'].includes(window[1]))) {
+          const coverageValues = [crowd.crowdNum, crowd.coverNum, crowd.coverage, crowd.crowdSize,
+            crowd.size, crowd.num, crowd.uv, crowd.count, crowd.population];
+          const size = coverageValues.map(value => String(value ?? '').normalize('NFKC').replace(/[,，\s人个]/g, ''))
+            .map(value => value.match(/^(\d+(?:\.\d+)?)(万|亿)?(\+)?$/)).find(Boolean);
+          const count = size ? Number(size[1]) * (size[2] === '亿' ? 1e8 : size[2] === '万' ? 1e4 : 1) : null;
+          const tooLarge = count > 1e8 || (count === 1e8 && Boolean(size[3]));
+          // Prefer the default 30-day scope; an oversized pack ranks below a usable 15-day pack.
+          const priority = !window ? 3 : window[1] === '30' ? 2 : 1;
+          return (tooLarge ? 91 : 100) + priority;
+        }
+        if (/\d+(?:日|天)/.test(candidate)) return 0;
+        return crowdMatchScore(requestedName, crowd);
+      }
+
+      function crowdForRequestedName(requestedName, forPortrait = false) {
+        const score = forPortrait ? portraitMatchScore : crowdMatchScore;
         const ranked = currentCrowds
-          .map((crowd) => ({ crowd: crowd, score: crowdMatchScore(requestedName, crowd) }))
+          .map((crowd) => ({ crowd: crowd, score: score(requestedName, crowd) }))
           .filter((item) => item.score > 0)
           .sort((left, right) => right.score - left.score);
+        if (ranked.length > 1 && ranked[0].score === ranked[1].score) return null;
         return ranked.length ? ranked[0].crowd : null;
       }
 
@@ -1275,7 +1296,7 @@ async function runDmpCrowdPresetAction(tabId, action, payload) {
           ok: true,
           account: accountSummary(),
           results: names.map((name) => {
-            const crowd = crowdForRequestedName(name);
+            const crowd = crowdForRequestedName(name, true);
             return {
               name: name,
               actualName: crowdNameOf(crowd),
@@ -2490,7 +2511,7 @@ async function sendTabMessageWithRetry(
   const startedAt = Date.now();
   let lastError = null;
   const actionType = String(message && message.type || '');
-  const cancelType = actionType === 'XHS_LOGIN_FILL_PASSWORD' || actionType === 'XHS_LOGIN_OPEN_ACCOUNT'
+  const cancelType = actionType === 'XHS_LOGIN_FILL_PASSWORD' || actionType === 'XHS_LOGIN_OPEN_ACCOUNT' || actionType === 'XHS_LOGIN_LOGOUT'
     ? 'XHS_LOGIN_CANCEL'
     : (actionType === 'XINGHE_FILL_LOGIN' || actionType === 'XINGHE_SELECT_ROLE'
       ? 'XINGHE_CANCEL_OPERATION'
@@ -2572,6 +2593,9 @@ async function sendTabMessageWithRetry(
       if (signal && signal.aborted) throwIfProjectTaskCancelled(signal);
       lastError = error;
     }
+    // Logout is a non-idempotent UI action that often closes its own document.
+    // Observe the destination instead of sending the action again.
+    if (actionType === 'XHS_LOGIN_LOGOUT') throw lastError || new Error('退出页面已跳转，请检查登录页。');
     await (signal ? waitMillisecondsWithSignal(700, signal) : waitMilliseconds(700));
   }
   if (signal) throwIfProjectTaskCancelled(signal);
@@ -2985,7 +3009,7 @@ async function tryGuangheSettingsRecovery(tabId) {
   return results && results[0] && results[0].result || { ok: false, message: '设置页恢复脚本未返回结果。' };
 }
 
-async function clickGuangheMenuItem(tabId, label, timeoutMs, framePurpose) {
+async function clickGuangheMenuItem(tabId, label, timeoutMs, framePurpose, revealLabel) {
   const startedAt = Date.now();
   let lastError = null;
   while (Date.now() - startedAt < timeoutMs) {
@@ -3002,28 +3026,42 @@ async function clickGuangheMenuItem(tabId, label, timeoutMs, framePurpose) {
       try {
         const results = await chrome.scripting.executeScript({
           target: { tabId, frameIds: [frame.frameId] },
-          args: [label],
-          func: (targetLabel) => {
+          args: [label, revealLabel || ''],
+          func: async (targetLabel, expectedVisibleLabel) => {
+            const sleep = (duration) => new Promise((resolve) => setTimeout(resolve, duration));
             const visible = (element) => {
               if (!element) return false;
               const rect = element.getBoundingClientRect();
               const style = getComputedStyle(element);
+              if (typeof element.checkVisibility === 'function' &&
+                  !element.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) return false;
+              for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+                const parentStyle = getComputedStyle(parent);
+                const parentRect = parent.getBoundingClientRect();
+                if (parentStyle.display === 'none' || parentStyle.visibility === 'hidden' ||
+                    (['hidden', 'clip'].includes(parentStyle.overflowY) && parentRect.height === 0)) return false;
+              }
               return rect.width > 0 && rect.height > 0 &&
                 style.display !== 'none' && style.visibility !== 'hidden';
             };
-            const candidates = Array.from(document.querySelectorAll(
+            const findVisible = (text) => Array.from(document.querySelectorAll(
               'a,button,[role="button"],[role="menuitem"],li,div,span'
-            )).filter((element) => (
-              visible(element) && String(element.textContent || '').trim() === targetLabel
-            ));
+            )).filter((element) => visible(element) && String(element.textContent || '').trim() === text);
+            // 已展开时不能再点分组，否则会把资产总览重新折叠。
+            if (expectedVisibleLabel && findVisible(expectedVisibleLabel).length) {
+              return { clicked: true, alreadyExpanded: true, label: targetLabel, url: location.href };
+            }
+            const candidates = findVisible(targetLabel);
             const item = candidates.map((element) => {
-              const target = element.closest(
-                'a,button,[role="button"],[role="menuitem"],li,[class*="menu-item"],[class*="menu-title"]'
-              ) || element;
+              // 展开事件绑定在子菜单标题，点击外层 li 不会向下触发标题的处理器。
+              const title = element.closest('[class*="submenu-title"],[class*="menu-title"],[class*="sub-menu-label"]');
+              const control = element.closest('a,button,[role="button"],[role="menuitem"]');
+              const target = title || (control && control.tagName !== 'LI' ? control : element);
               const rect = target.getBoundingClientRect();
               return {
                 target,
-                score: (rect.width <= 360 && rect.height <= 100 ? 100 : 0) -
+                score: (title ? 200 : 0) + (element.children.length === 0 ? 50 : 0) +
+                  (rect.width <= 360 && rect.height <= 100 ? 100 : 0) -
                   Math.max(0, String(target.textContent || '').trim().length - targetLabel.length),
               };
             }).sort((left, right) => right.score - left.score)[0];
@@ -3031,6 +3069,16 @@ async function clickGuangheMenuItem(tabId, label, timeoutMs, framePurpose) {
             item.target.scrollIntoView({ block: 'center', inline: 'nearest' });
             if (item.target.tagName === 'A') item.target.setAttribute('target', '_self');
             item.target.click();
+            // “内容数据”是折叠分组。确认子菜单已经出现后再让后台点击“资产总览”，
+            // 避免页面动画/异步渲染期间把下一步点击落到空白处。
+            if (expectedVisibleLabel) {
+              const revealStartedAt = Date.now();
+              while (Date.now() - revealStartedAt < 6000) {
+                if (findVisible(expectedVisibleLabel).length) break;
+                await sleep(120);
+              }
+              if (!findVisible(expectedVisibleLabel).length) return null;
+            }
             return {
               clicked: true,
               label: targetLabel,
@@ -3366,7 +3414,7 @@ async function waitForGuangheAutomaticSyncFrame(tabId, preferredFrameId, timeout
 }
 
 async function openRecoveredGuangheContentPage(tabId) {
-  await clickGuangheMenuItem(tabId, '\u5185\u5bb9\u6570\u636e', 15000);
+  await clickGuangheMenuItem(tabId, '\u5185\u5bb9\u6570\u636e', 15000, 'menu', '资产总览');
   await clickGuangheMenuItem(tabId, '\u8d44\u4ea7\u603b\u89c8', 15000);
   const readyFrame = await waitForGuangheAssetOverview(tabId, 30000);
   rememberGuangheContext(tabId, readyFrame.frameId, true);
@@ -3455,7 +3503,7 @@ async function runBusinessDefenseGuanghe(options) {
       const recovery = await tryGuangheSettingsRecovery(tabId);
       if (!recovery.ok) throw new Error(recovery.message || '光合账号无运营权限。');
       await waitMilliseconds(800);
-      await clickGuangheMenuItem(tabId, '内容数据', 15000);
+      await clickGuangheMenuItem(tabId, '内容数据', 15000, 'menu', '资产总览');
       await clickGuangheMenuItem(tabId, '资产总览', 15000);
       const readyFrame = await waitForGuangheAssetOverview(tabId, 30000);
       rememberGuangheContext(tabId, readyFrame.frameId, true);
@@ -3490,7 +3538,7 @@ async function runBusinessDefenseSycm(options) {
     try {
       response = await sendTabMessageWithRetry(tabId, {
         type: 'SYCM_RUN_TRAFFIC_DIAGNOSIS',
-      }, 90000, { frameId: 0 }, signal);
+      }, 120000, { frameId: 0 }, signal);
       if (response && response.ok) break;
       const message = String(response && response.message || '');
       if (attempt === 0 && /30天|日期工具条|日期未完成切换|页面稳定/.test(message)) {
@@ -3770,26 +3818,26 @@ async function runContentDiagnosisWxtSection(tabId, runId, section) {
 
 async function runBusinessDefenseDmp(options) {
   const includeXiaohongshu = !(options && options.includeXiaohongshu === false);
-  const expectedRoles = includeXiaohongshu
-    ? ['tt', 'store', 'xhs', 'xhsVisit']
-    : ['tt', 'store'];
+  const targets = [
+    { key: 'tt', name: '淘天内容人群资产' },
+    { key: 'store', name: '全店人群资产' },
+  ];
+  if (includeXiaohongshu) targets.push(
+    { key: 'industryCategory', name: '行业类目人群资产' },
+    { key: 'industryCategoryPurchase', name: '行业类目购买人群资产' },
+    { key: 'storePurchase', name: '店铺购买人群资产' },
+    { key: 'xhs', name: '小红书内容人群资产' },
+    { key: 'xhsVisit', name: '小红书进店人群' },
+  );
+  const expectedRoles = targets.filter(({ key }) =>
+    options?.requireXiaohongshu !== false || !['xhs', 'xhsVisit'].includes(key)
+  ).map(({ key }) => key);
   const tabId = await openOrReuseTab(BUSINESS_DEFENSE_DMP_URL, ['*://dmp.taobao.com/*']);
   await waitTabComplete(tabId, 45000);
   await reloadPlatformTab(tabId, 45000);
-  const targetNames = [
-    '淘天内容人群资产',
-    '全店人群资产',
-  ].concat(includeXiaohongshu ? [
-    '小红书内容人群资产',
-    '小红书进店人群',
-  ] : []);
+  const targetNames = targets.map(({ name }) => name);
   const inspection = await runDmpCrowdPresetAction(tabId, 'inspect', { names: targetNames });
   const inspectedCrowds = inspection && Array.isArray(inspection.results) ? inspection.results : [];
-  const inspectedByName = new Map(inspectedCrowds.map((item) => [item.name, item]));
-  const missingCrowds = targetNames.filter((name) => {
-    const item = inspectedByName.get(name);
-    return !item || !item.exists;
-  });
   if (!inspection || inspection.ok === false) {
     throw new Error(
       'DMP 未能读取“我的人群”列表，请确认达摩盘页面已登录。'
@@ -3823,7 +3871,7 @@ async function runBusinessDefenseDmp(options) {
     results = await chrome.scripting.executeScript({
       target: { tabId },
       world: 'MAIN',
-      func: async (creationResults) => {
+      func: async (creationResults, wanted) => {
         const REQUEST_TYPE = 'DMP_PORTRAIT_REQUEST_V2';
         const RESPONSE_TYPE = 'DMP_PORTRAIT_RESPONSE_V2';
         const normalize = (value) => String(value || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
@@ -3849,7 +3897,7 @@ async function runBusinessDefenseDmp(options) {
           const base = fallback && typeof fallback === 'object' ? fallback : {};
           return {
             crowdId: source.crowdId ?? source.id ?? base.crowdId ?? base.id ?? '',
-            crowdName: source.crowdName ?? source.name ?? base.crowdName ?? base.name ?? '',
+            crowdName: base.crowdName || base.name || source.crowdName || source.name || '',
             coverage: coverageFrom(
               source.crowdNum, source.coverNum, source.coverage, source.crowdSize,
               source.size, source.num, source.uv, source.count, source.population, source.optionNum,
@@ -3883,12 +3931,6 @@ async function runBusinessDefenseDmp(options) {
         }
 
         try {
-          const wanted = [
-            { key: 'tt', name: '淘天内容人群资产' },
-            { key: 'store', name: '全店人群资产' },
-            { key: 'xhs', name: '小红书内容人群资产' },
-            { key: 'xhsVisit', name: '小红书进店人群' },
-          ];
           const selectedByRole = new Map();
           (Array.isArray(creationResults) ? creationResults : []).forEach((result) => {
             const item = wanted.find((candidate) => normalize(candidate.name) === normalize(result && result.name));
@@ -3920,12 +3962,10 @@ async function runBusinessDefenseDmp(options) {
             for (const item of availableWanted) {
               const previous = selectedByRole.get(item.key);
               const summary = crowds.find((crowd) => (
-                String(crowd && crowd.crowdId || '') === String(previous.crowd.crowdId || '') ||
-                normalize(crowd && crowd.crowdName) === normalize(previous.crowd.crowdName) ||
-                normalize(crowd && crowd.crowdName) === normalize(item.name)
+                String(crowd?.crowdId ?? crowd?.id ?? '') === String(previous.crowd.crowdId)
               ));
               if (!summary && !previous) continue;
-              let crowd = summary ? compactCrowd(summary) : previous.crowd;
+              let crowd = summary ? compactCrowd(summary, previous.crowd) : previous.crowd;
               if (!hasCoverage(crowd) && previous && hasCoverage(previous.crowd)) crowd = previous.crowd;
               if (!hasCoverage(crowd)) {
                 try {
@@ -4012,7 +4052,7 @@ async function runBusinessDefenseDmp(options) {
               continue;
             }
             try {
-              const maxPortraitAttempts = 3;
+              const maxPortraitAttempts = 5;
               let portrait = null;
               let charts = [];
               let ageChart = null;
@@ -4120,7 +4160,7 @@ async function runBusinessDefenseDmp(options) {
           };
         }
       },
-      args: [ensureResult && ensureResult.results || []],
+      args: [ensureResult.results, targets],
     });
   } catch (error) {
     const failures = (ensureResult && ensureResult.results || []).filter((item) => !item.ok).map((item) => (
@@ -4138,17 +4178,14 @@ async function runBusinessDefenseDmp(options) {
   }
   const snapshotResults = scriptResult && scriptResult.output;
   if (!Array.isArray(snapshotResults) || !snapshotResults.length) throw new Error('DMP 未返回画像数据。');
-  const roleLabels = {
-    tt: '淘天内容人群资产',
-    xhs: '小红书内容人群资产',
-    store: '全店人群资产',
-    xhsVisit: '小红书进店人群',
-  };
+  const roleLabels = Object.fromEntries(targets.map(({ key, name }) => [key, name]));
   const snapshot = {
     schema: 2,
     savedAt: Date.now(),
     resultSignature: 'business-defense-auto',
     requestedTags: ['年龄', '消费能力等级'],
+    requestedRoles: targets.map(({ key }) => key),
+    requiredRoles: expectedRoles,
     results: snapshotResults,
     ensureResults: ensureResult && ensureResult.results || [],
   };
@@ -4434,7 +4471,7 @@ async function runXhsAnalysisTask(options) {
   if (!storeId) throw new Error('小红书取数缺少店铺归属标识。');
   const dateRange = normalizeXhsDateRange(source.dateRange, true);
   const runId = batchText(source.runId, 120) || ('xhs-' + Date.now().toString(36));
-  const collectionRun = xhsRuntime.run({
+  const collectionRequest = {
     runId,
     accountKey: storeId,
     dateRange,
@@ -4443,13 +4480,26 @@ async function runXhsAnalysisTask(options) {
     concurrentAccountTabs: source.concurrentAccountTabs,
     taskOwnedTabIds: source.taskOwnedTabIds,
     signal,
-  });
+  };
+  const collectionRun = typeof source.collectAccounts === 'function'
+    ? source.collectAccounts(collectionRequest) : xhsRuntime.run(collectionRequest);
   if (trackPendingRun) trackPendingRun(collectionRun);
   const collection = await (signal
     ? raceWithProjectTaskSignal(collectionRun, signal)
     : collectionRun);
   if (signal) throwIfProjectTaskCancelled(signal);
   const collections = collection && collection.platforms || {};
+  if (typeof source.collectAccounts === 'function') {
+    await chrome.storage.local.set({ xhsCollectionStatusV1: {
+      schemaVersion: 1, runId, running: false, status: collection.status,
+      updatedAt: Date.now(), finishedAt: Date.now(), requestedPlatforms: platforms,
+      sourceAccounts: collection.sourceAccounts,
+      platforms: Object.fromEntries(platforms.map(platform => [platform, {
+        status: collections[platform]?.status || 'failed', collectedAt: collections[platform]?.finishedAt,
+        errors: collections[platform]?.errors || [], warnings: collections[platform]?.warnings || [],
+      }])),
+    } });
+  }
   const generatedAt = new Date().toISOString();
   const snapshot = XhsAnalysis.createXhsAnalysisSnapshot({
     runId,
@@ -4460,7 +4510,13 @@ async function runXhsAnalysisTask(options) {
     asOf: dateRange.to,
     targetRoi: Number.isFinite(Number(source.targetRoi)) ? Number(source.targetRoi) : null,
     collections,
+    sourceAccounts: collection && collection.sourceAccounts || [],
   });
+  const directory = await chrome.storage.local.get('taobaoProjectDirectoryV1');
+  const reportStore = ((directory.taobaoProjectDirectoryV1 || {}).stores || []).find(store => store.id === storeId);
+  if (snapshot.pgy && reportStore && reportStore.classification) {
+    snapshot.pgy.classificationConfig = reportStore.classification;
+  }
   let archiveBundle;
   try {
     XhsMetrics.assertSnapshotWithinLimit(snapshot);
@@ -4470,6 +4526,11 @@ async function runXhsAnalysisTask(options) {
     archiveBundle = XhsMetrics.createXhsAnalysisArchiveBundle(snapshot);
   }
   const archivedSnapshot = archiveBundle.snapshot;
+  if (archivedSnapshot.detailArchive && archivedSnapshot.detailArchive.complete !== true) {
+    throw Object.assign(new Error('明细超过归档容量，未保存截断报告；原有报告未替换。请缩小日期范围后重新取数。'), {
+      code: 'XHS_ARCHIVE_CAPACITY_EXCEEDED',
+    });
+  }
   XhsMetrics.assertSnapshotWithinLimit(archivedSnapshot);
   const platformFailures = platforms.filter((platform) => ![
     'complete', 'verified_no_spend',
@@ -4606,7 +4667,7 @@ async function runContentDiagnosisReport(options) {
       platform: 'dmp',
       name: '内容人群画像诊断',
       run: async () => {
-        const detail = await runBusinessDefenseDmp();
+        const detail = await runBusinessDefenseDmp({ requireXiaohongshu: selectedXhsPlatforms.length > 0 });
         if (!detail || !detail.snapshot || !Array.isArray(detail.snapshot.results)) {
           throw new Error('DMP 未保存本次人群画像快照。');
         }
@@ -4629,6 +4690,7 @@ async function runContentDiagnosisReport(options) {
           taskConcurrency: options && options.taskConcurrency,
           concurrentAccountTabs: options && options.concurrentAccountTabs,
           taskOwnedTabIds: options && options.taskOwnedTabIds,
+          collectAccounts: options && options.collectAccounts,
           signal,
           trackPendingRun,
         });
@@ -4936,7 +4998,10 @@ function sanitizeAccountSessionVault(value) {
       groupId: storeGroupIds.has(item.groupId) ? item.groupId : '',
       credentialBindings: {
         taobaoAccountId: batchText(item.credentialBindings && item.credentialBindings.taobaoAccountId, 100),
-        xiaohongshuAccountId: batchText(item.credentialBindings && item.credentialBindings.xiaohongshuAccountId, 100),
+       xiaohongshuAccountId: batchText(item.credentialBindings && item.credentialBindings.xiaohongshuAccountId, 100),
+        xiaohongshuAccountIds: Array.isArray(item.credentialBindings && item.credentialBindings.xiaohongshuAccountIds)
+          ? item.credentialBindings.xiaohongshuAccountIds.slice() : item.credentialBindings && item.credentialBindings.xiaohongshuAccountId
+            ? [item.credentialBindings.xiaohongshuAccountId] : [],
       },
     };
   }).filter(Boolean);
@@ -4965,6 +5030,17 @@ function sanitizeAccountSessionVault(value) {
   }).filter(Boolean);
   const accountsById = new Map(accounts.map((account) => [account.id, account]));
   stores.forEach((store) => {
+    let ids = store.credentialBindings.xiaohongshuAccountIds;
+    if (Number(source.schema) < 5 && !Array.isArray((source.stores || []).find(item => item.id === store.id)?.credentialBindings?.xiaohongshuAccountIds)) {
+      ids = ids.filter(id => { const account = accountsById.get(id); return account && account.storeId === store.id && account.platform === 'xiaohongshu' && account.enabled !== false; });
+      store.credentialBindings.xiaohongshuAccountIds = ids;
+    }
+    if (ids.length > 500 || new Set(ids).size !== ids.length || ids.some(id => {
+      const account = accountsById.get(id);
+      return typeof id !== 'string' || !account || account.storeId !== store.id ||
+        account.platform !== 'xiaohongshu' || account.enabled === false;
+    })) throw new Error('小红书账号列表包含无效、重复或停用的账号，请检查账号库。');
+    store.credentialBindings.xiaohongshuAccountId = ids[0] || '';
     [['taobaoAccountId', 'taobao'], ['xiaohongshuAccountId', 'xiaohongshu']].forEach(([key, platform]) => {
       const account = accountsById.get(store.credentialBindings[key]);
       if (!account || account.storeId !== store.id || account.platform !== platform || account.enabled === false) {
@@ -4973,7 +5049,7 @@ function sanitizeAccountSessionVault(value) {
     });
   });
   return {
-    schema: 4,
+    schema: 5,
     accountGroups,
     storeGroups,
     stores,
@@ -5992,11 +6068,17 @@ async function ensureXhsPlatformSession(platform, account, options) {
   const submitAndRememberTaskSession = async () => {
     try {
       const result = await submitXhsPasswordLogin(tabId, platform, account, source);
+      if (source.allowExistingSession !== true && !(result && result.credentialSubmitted === true) &&
+          !(taskSessionCoordinator && taskSessionCoordinator.established === true)) {
+        throw batchError('XHS_EXISTING_SESSION_UNVERIFIED',
+          '平台自动恢复了未经本次账号密码验证的登录态，已停止取数。请退出该平台账号后重试。', { tabId, platform });
+      }
       if (taskSessionCoordinator && result &&
           (result.credentialSubmitted === true || result.taskSessionReused === true)) {
         taskSessionCoordinator.established = true;
       }
-      return result;
+      return result && result.credentialSubmitted !== true && taskSessionCoordinator && taskSessionCoordinator.established === true
+        ? Object.assign({}, result, { taskSessionReused: true }) : result;
     } catch (error) {
       if (taskSessionCoordinator && error && error.credentialSubmitted === true) {
         taskSessionCoordinator.established = true;
@@ -6190,6 +6272,12 @@ async function loginXhsAccount(account, options) {
       });
       if (result && (result.credentialSubmitted === true || result.taskSessionReused === true)) {
         taskSessionCoordinator.established = true;
+      }
+      // Only the same platform/tab's submitted credentials survive captcha recovery.
+      if (result && result.taskSessionReused === true && resumeContext &&
+          resumeContext.platform === platform && resumeContext.credentialSubmitted === true &&
+          Number(resumeContext.tabId) === Number(result.tabId)) {
+        return { ...result, credentialSubmitted: true };
       }
       return result;
     } catch (error) {
@@ -6770,7 +6858,12 @@ async function preflightProjectTaskCredentials(payload) {
   if (!['vault', 'currentSession'].includes(credentialMode)) {
     throw new Error('请选择有效的登录方式。');
   }
-  if (credentialMode === 'currentSession') return null;
+  if (credentialMode === 'currentSession') {
+    if (normalizeProjectPlatformTaskIds(source.platforms).some(platform => ['pgy', 'juguang'].includes(platform))) {
+      throw new Error('蒲公英、聚光必须使用账号库：先退出，再登录所选品牌账号后取数。');
+    }
+    return null;
+  }
   const vaultScopeId = sanitizeVaultScopeId(source.vaultScopeId);
   const store = source.store && typeof source.store === 'object' ? source.store : {};
   const storeId = batchText(store.id, 100);
@@ -7304,7 +7397,7 @@ async function prepareProjectPlatformSessions(plan, options) {
                   platform,
                   taskOwnedTabIds[platform],
                 ])),
-                allowExistingSession: true,
+                allowExistingSession: source.allowExistingXhsSession === true,
                 assertCredentialAuthorization: assertProjectCredentialAuthorization,
                 sessionPreparationTimeoutMs: source.sessionPreparationTimeoutMs,
               })
@@ -7319,6 +7412,8 @@ async function prepareProjectPlatformSessions(plan, options) {
                   code: String(item && item.code || '').slice(0, 80),
                   message: String(item && item.message || '').slice(0, 500),
                   tabId: Number(item && item.tabId) || null,
+                  credentialSubmitted: item && item.credentialSubmitted === true,
+                  taskSessionReused: item && item.taskSessionReused === true,
                 }];
               })),
             };
@@ -7377,6 +7472,92 @@ async function prepareProjectPlatformSessions(plan, options) {
   }
 }
 
+async function explicitLogoutXhsPlatform(platform, tabId, signal) {
+  throwIfProjectTaskCancelled(signal);
+  const tab = await chrome.tabs.get(tabId);
+  if (tab && tab.url === 'about:blank') {
+    await chrome.tabs.update(tabId, { url: XHS_PLATFORM_ENTRY_URLS[platform], active: false });
+  } else if (!tab || !XhsAccountLogin.isAllowedPlatformDocumentUrl(platform, tab.url)) {
+    throw batchError('XHS_LOGIN_TAB_UNTRUSTED', '退出账号前发现任务页面地址异常，已停止取数。', { platform, tabId });
+  }
+  await waitTabComplete(tabId, 45000, signal);
+  const state = await waitForXhsLoginState(tabId, platform, value => value.kind !== 'loading', 30000, signal);
+  const loggedOut = value => value.kind === 'login';
+  if (loggedOut(state)) return { logoutVerified: true, alreadyLoggedOut: true };
+  if (!['loggedIn', 'productReady', 'entry'].includes(state.kind)) {
+    throw batchError('XHS_LOGOUT_NOT_CONFIRMED', '无法确认旧账号退出，请在任务页面完成退出后重试；尚未取数。', { platform, tabId });
+  }
+  const target = state.documentId ? { documentId: state.documentId } : { frameId: state.frameId || 0 };
+  throwIfProjectTaskCancelled(signal);
+  let response;
+  try {
+    response = await sendTabMessageWithRetry(tabId, { type: 'XHS_LOGIN_LOGOUT' }, 10000, target, signal);
+  } catch (error) {
+    throwIfProjectTaskCancelled(signal);
+    // Navigation may close the response channel; observation, not sending or
+    // clicking, proves logout. The sender handles cancellation and never retries.
+  }
+  if (response && response.ok === false && !(state.kind === 'entry' && response.code === 'XHS_LOGOUT_CONTROL_MISSING')) {
+    throw batchError(response.code || 'XHS_LOGOUT_FAILED', response.message || '退出登录失败，已停止取数。', { platform, tabId });
+  }
+  let finalState = await waitForXhsLoginState(tabId, platform, value => loggedOut(value) || value.kind === 'entry', 30000, signal);
+  if (finalState.kind === 'entry') {
+    const entryTarget = finalState.documentId ? { documentId: finalState.documentId } : { frameId: finalState.frameId || 0 };
+    await sendTabMessageWithRetry(tabId, { type: 'XHS_LOGIN_OPEN_ACCOUNT' }, 5000, entryTarget, signal);
+    finalState = await waitForXhsLoginState(tabId, platform, loggedOut, 30000, signal);
+  }
+  throwIfProjectTaskCancelled(signal);
+  if (!loggedOut(finalState)) {
+    throw batchError('XHS_LOGOUT_NOT_CONFIRMED', '平台仍未退出旧账号，已阻止登录与取数，请手动退出后重试。', { platform, tabId });
+  }
+  return { logoutVerified: true };
+}
+
+// Account switching is intentionally limited to the XHS business/login origins.
+// Await the previous runtime before calling this; never clear Taobao sessions.
+async function resetXhsLoginContext(tabIds, signal) {
+  if (!chrome.cookies || !chrome.cookies.getAll || !chrome.cookies.remove) {
+    throw new Error('扩展缺少账号切换权限，请升级并重新授权。');
+  }
+  const origins = ['https://pgy.xiaohongshu.com', 'https://ad.xiaohongshu.com',
+    'https://customer.xiaohongshu.com', 'https://passport.xiaohongshu.com'];
+  for (const tabId of tabIds) {
+    throwIfProjectTaskCancelled(signal);
+    let tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab && tab.status === 'loading') {
+      await waitTabComplete(tabId, 45000, signal);
+      throwIfProjectTaskCancelled(signal);
+      tab = await chrome.tabs.get(tabId);
+    }
+    if (!tab || !origins.includes(new URL(tab.url || 'about:blank').origin)) continue;
+    await chrome.scripting.executeScript({ target: { tabId }, func: () => {
+      localStorage.clear(); sessionStorage.clear();
+    } });
+    // Unload old scripts before cookies are removed, so they cannot refresh sessions.
+    await chrome.tabs.update(tabId, { url: 'about:blank', active: false });
+    await waitTabComplete(tabId, 15000, signal);
+  }
+  const hosts = new Set(origins.map(origin => new URL(origin).hostname));
+  const belongsToLogin = cookie => {
+    const host = String(cookie.domain || '').replace(/^\./, '').toLowerCase();
+    return hosts.has(host) || (host === 'xiaohongshu.com' && cookie.hostOnly !== true);
+  };
+  // URL-only queries omit cookies scoped to /login, /api, etc. Read all paths,
+  // but delete only business/login host cookies and their shared parent session.
+  for (const cookie of (await chrome.cookies.getAll({ domain: 'xiaohongshu.com' })).filter(belongsToLogin)) {
+    throwIfProjectTaskCancelled(signal);
+    const host = String(cookie.domain).replace(/^\./, '');
+    const origin = host === 'xiaohongshu.com' ? origins[0] : 'https://' + host;
+    const removed = await chrome.cookies.remove({ url: origin + cookie.path, name: cookie.name,
+      storeId: cookie.storeId, ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}) });
+    if (!removed) throw batchError('XHS_SESSION_RESET_FAILED', '旧小红书账号退出失败，已停止登录和取数。');
+  }
+  throwIfProjectTaskCancelled(signal);
+  if ((await chrome.cookies.getAll({ domain: 'xiaohongshu.com' })).some(belongsToLogin)) {
+    throw batchError('XHS_SESSION_RESET_FAILED', '仍检测到旧小红书会话，已停止取数。请关闭其他小红书业务页面后重试。');
+  }
+}
+
 async function runProjectTask(payload, executionOptions) {
   const source = payload && typeof payload === 'object' ? payload : {};
   const execution = executionOptions && typeof executionOptions === 'object' ? executionOptions : {};
@@ -7389,6 +7570,9 @@ async function runProjectTask(payload, executionOptions) {
   const credentialMode = source.credentialMode;
   if (!['vault', 'currentSession'].includes(credentialMode)) {
     throw new Error('请选择有效的登录方式。');
+  }
+  if (credentialMode === 'currentSession' && platforms.some(platform => ['pgy', 'juguang'].includes(platform))) {
+    throw new Error('蒲公英、聚光必须使用账号库：先退出，再登录所选品牌账号后取数。');
   }
   const vaultScopeId = credentialMode === 'vault' ? sanitizeVaultScopeId(source.vaultScopeId) : '';
   const hasXhs = platforms.some((platform) => XHS_PLATFORM_TASK_IDS.includes(platform));
@@ -7427,6 +7611,8 @@ async function runProjectTask(payload, executionOptions) {
   execution.baseStatus = baseStatus;
   let committedArchive = null;
   let credentialPlan = execution.credentialPlan || null;
+  const multiAccountResults = new Map();
+  let multiAccountStar = null;
   execution.credentialPlan = null;
   let loginResult = { state: credentialMode === 'vault' ? 'pending' : 'currentSession', noPermission: false };
   const taskOwnedTabIds = {};
@@ -7447,7 +7633,10 @@ async function runProjectTask(payload, executionOptions) {
     for (const platform of selected) {
       const url = platform === 'adstar'
         ? BUSINESS_DEFENSE_XINGHE_URL
-        : XHS_PLATFORM_ENTRY_URLS[platform];
+        // Reserve an owned tab without loading an old XHS session while Star
+        // login/collection or another XHS platform is still running. The logout
+        // gate opens the product page just-in-time and immediately logs it out.
+        : 'about:blank';
       const created = await chrome.tabs.create({ url, active: false });
       const tabId = Number(created && created.id);
       if (!Number.isInteger(tabId) || tabId <= 0) {
@@ -7485,9 +7674,14 @@ async function runProjectTask(payload, executionOptions) {
         taskId,
       );
       throwIfProjectTaskCancelled(signal);
-      const prepared = await prepareProjectPlatformSessions(credentialPlan, {
+      // XHS logout/login is just-in-time for each platform: a second logout
+      // invalidates shared SSO, so finish collecting one before opening the next.
+      const preparationPlan = { ...credentialPlan,
+        accounts: { ...credentialPlan.accounts, xiaohongshu: null } };
+      const prepared = await prepareProjectPlatformSessions(preparationPlan, {
         signal,
         taskOwnedTabIds,
+        allowExistingXhsSession: false,
         assertFreshVaultAuthorization: execution.assertFreshVaultAuthorization,
         onVerificationWaiting: async (details) => {
           const waiting = Array.isArray(details && details.waitingPlatforms)
@@ -7631,6 +7825,96 @@ async function runProjectTask(payload, executionOptions) {
         phase: '验证已完成，继续读取小红书数据',
       }), taskId);
     };
+    const collectAccounts = credentialMode === 'vault' && credentialPlan &&
+      (credentialPlan.accounts.xiaohongshuAccounts || [credentialPlan.accounts.xiaohongshu].filter(Boolean)).length > 0 ? async request => {
+      throwIfProjectTaskCancelled(signal);
+      const loginAccounts = credentialPlan.accounts.xiaohongshuAccounts || [credentialPlan.accounts.xiaohongshu].filter(Boolean);
+      const selected = request.platforms.filter(platform => ['pgy', 'juguang'].includes(platform));
+      if (request.platforms.includes('adstar') && !multiAccountStar) {
+        const collected = await xhsRuntime.run({ ...request, platforms: ['adstar'], runId: taskId + '-star' });
+        throwIfProjectTaskCancelled(signal);
+        multiAccountStar = collected.platforms.adstar;
+      }
+      const statusFor = () => loginAccounts.map(account => ({
+        id: account.id, label: XhsAccountLogin.safeAccountLabel(account),
+        platforms: Object.fromEntries(selected.map(platform => [platform, {
+          status: multiAccountResults.get(account.id)?.platforms?.[platform]?.status || 'pending',
+        }])),
+      }));
+      for (const account of loginAccounts) {
+        throwIfProjectTaskCancelled(signal);
+        const previous = multiAccountResults.get(account.id);
+        const pending = selected.filter(platform => !['complete', 'verified_no_spend'].includes(previous?.platforms?.[platform]?.status));
+        if (!pending.length) continue;
+        const safe = { id: account.id, label: XhsAccountLogin.safeAccountLabel(account) };
+        await saveProjectTaskStatus({ ...baseStatus, phase: '准备登录并采集 ' + safe.label,
+          activeSourceAccountId: account.id, sourceAccounts: statusFor() }, taskId);
+        const result = previous || { account: safe, platforms: {} };
+        multiAccountResults.set(account.id, result);
+        for (const platform of pending) {
+          try {
+            if (execution.assertFreshVaultAuthorization) await execution.assertFreshVaultAuthorization();
+            throwIfProjectTaskCancelled(signal);
+            await saveProjectTaskStatus({ ...baseStatus, phase: '退出 ' + platform + ' 旧账号，登录 ' + safe.label,
+              activeSourceAccountId: account.id, sourceAccounts: statusFor() }, taskId);
+            await explicitLogoutXhsPlatform(platform, taskOwnedTabIds[platform], signal);
+            throwIfProjectTaskCancelled(signal);
+            await resetXhsLoginContext(selected.map(platform => taskOwnedTabIds[platform]).filter(Boolean), signal);
+            throwIfProjectTaskCancelled(signal);
+            await chrome.tabs.update(taskOwnedTabIds[platform], { url: XHS_PLATFORM_ENTRY_URLS[platform], active: false });
+            throwIfProjectTaskCancelled(signal);
+            const prepared = await prepareProjectPlatformSessions({ ...credentialPlan,
+              platforms: [platform], accounts: { taobao: null, xiaohongshu: account } }, {
+              signal, taskOwnedTabIds, allowExistingXhsSession: false,
+              assertFreshVaultAuthorization: execution.assertFreshVaultAuthorization,
+              onVerificationWaiting: details => saveProjectTaskStatus({ ...baseStatus, paused: true,
+                waitingForVerification: true, phase: safe.label + ' 等待人工验证',
+                status: 'waiting_verification', verificationPlatforms: details.waitingPlatforms,
+                activeSourceAccountId: account.id, sourceAccounts: statusFor() }, taskId),
+              onVerificationResolved: () => saveProjectTaskStatus({ ...baseStatus, phase: safe.label + ' 验证完成，继续采集',
+                activeSourceAccountId: account.id, sourceAccounts: statusFor() }, taskId),
+            });
+            throwIfProjectTaskCancelled(signal);
+            const ready = [];
+            const state = prepared.xiaohongshu?.platforms?.[platform];
+            if (state && state.ok && state.credentialSubmitted === true) ready.push(platform);
+            else result.platforms[platform] = { platform, status: 'failed', errors: [{
+              code: state?.code || 'LOGIN_FAILED', message: state?.message || '登录身份验证失败。',
+            }] };
+            let remaining = ready;
+            for (let attempt = 0; remaining.length && attempt < 2; attempt += 1) {
+              throwIfProjectTaskCancelled(signal);
+              try {
+                const collected = await xhsRuntime.run({ ...request, platforms: remaining,
+                  runId: taskId + '-' + account.id, accountKey: storeId + ':login:' + account.id,
+                  concurrentAccountTabs: 1, taskOwnedTabIds });
+                throwIfProjectTaskCancelled(signal);
+                Object.assign(result.platforms, collected.platforms);
+                remaining = remaining.filter(platform => result.platforms[platform]?.status === 'failed' &&
+                  (result.platforms[platform].errors || []).every(error => error.retryable !== false));
+              } catch (error) {
+                if (error.code !== 'VERIFICATION_REQUIRED') throw error;
+                await onReportVerificationRequired(error);
+                attempt -= 1;
+              }
+            }
+          } catch (error) {
+            if (isProjectTaskCancellation(error, signal)) throw error;
+            if (!['complete', 'verified_no_spend'].includes(result.platforms[platform]?.status)) {
+              result.platforms[platform] = { platform, status: 'failed', errors: [{ code: error.code || 'LOGIN_ACCOUNT_FAILED',
+                message: /^XHS_LOGOUT_/.test(error.code || '') ? error.message : '登录账号采集失败，请检查该账号登录状态后重试。' }] };
+            }
+          }
+        }
+        await saveProjectTaskStatus({ ...baseStatus, phase: safe.label + ' 采集完成', sourceAccounts: statusFor() }, taskId);
+      }
+      const merged = XhsMultiAccount.mergeCollections({ adstar: multiAccountStar,
+        accounts: [...multiAccountResults.values()], selectedPlatforms: request.platforms,
+        runId: request.runId, dateRange: request.dateRange });
+      throwIfProjectTaskCancelled(signal);
+      const statuses = Object.values(merged.platforms).map(result => result.status);
+      return { ...merged, status: statuses.every(status => ['complete', 'verified_no_spend'].includes(status)) ? 'complete' : 'partial' };
+    } : undefined;
     try {
       await saveProjectTaskStatus(
         Object.assign({}, baseStatus, { phase: '一键读取并生成项目结果' }),
@@ -7646,6 +7930,7 @@ async function runProjectTask(payload, executionOptions) {
         concurrentAccountTabs: source.concurrentAccountTabs,
         taskOwnedTabIds,
         signal,
+        collectAccounts,
         onVerificationRequired: onReportVerificationRequired,
       }).promise;
       throwIfProjectTaskCancelled(signal);
@@ -8460,6 +8745,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         timedOut: result.timedOut === true,
         capped: result.capped === true,
         failed: result.failed === true,
+        scanDiagnostics: result.scanDiagnostics || null,
         fallbackUsed: result.fallbackUsed === true,
         directLookupUsed: result.directLookupUsed === true,
         directLookupMatched: result.directLookupMatched || 0,

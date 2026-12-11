@@ -68,7 +68,7 @@ function createVaultLoginHarness(platform, reuseExistingTab) {
     async waitTabComplete() {},
     async confirmXhsPlatformSession() { return null; },
     async submitXhsPasswordLogin(id, selectedPlatform) {
-      return { tabId: Number(id), platform: selectedPlatform, state: 'loggedIn' };
+      return { tabId: Number(id), platform: selectedPlatform, state: 'loggedIn', credentialSubmitted: true };
     },
     throwIfProjectTaskCancelled() {},
   });

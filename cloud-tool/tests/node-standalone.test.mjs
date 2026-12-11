@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import vm from "node:vm";
 import test from "node:test";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -238,6 +239,38 @@ test(
       });
       assert.equal(authenticated.status, 200);
 
+      // Exercise the shipped browser upload sanitizer against the real HTTP
+      // API and encrypted filesystem storage, not a mocked success response.
+      const syncSource = await readFile(join(root, 'public/cloud-sync.js'), 'utf8');
+      const uploadContext = { URL };
+      vm.runInNewContext(
+        syncSource.slice(syncSource.indexOf('const MAX_API_BYTES'), syncSource.indexOf('const SYNC_KEYS')) +
+        syncSource.slice(syncSource.indexOf('function isPlainObject'), syncSource.indexOf('function unwrapResponse')) +
+        '\nglobalThis.sanitize = sanitizeUploadRun;', uploadContext);
+      const reportTime = Date.now();
+      const generatedRun = {
+        schema: 2, runId: 'store-run-node-generated-dmp', batchId: 'node-report-test',
+        taskType: 'report', runMode: 'current', status: 'success', failures: [],
+        startedAt: reportTime, finishedAt: reportTime, updatedAt: reportTime,
+        account: { id: 'node-report', name: 'Fixture', storeId: 'node-store', storeName: 'Fixture store' },
+        snapshots: {
+          dmpPortraitSnapshotV1: { resultSignature: 'business-defense-auto', total: 123 },
+          taobaoContentDiagnosisReportV1: { dmp: { resultSignature: 'legacy-marker', total: 456 } },
+        },
+      };
+      const cleanReport = uploadContext.sanitize(generatedRun, generatedRun.runId);
+      const reportSaved = await fetch(`${origin}/api/runs`, {
+        method: 'POST', headers: { 'content-type': 'application/json', origin, cookie },
+        body: JSON.stringify({ run: cleanReport, expectedAbsent: true }),
+      });
+      assert.equal(reportSaved.status, 201);
+      assert.equal((await reportSaved.json()).stored, true);
+      const reportObjects = await runObjectFiles(dataRoot, generatedRun.runId);
+      assert.equal(reportObjects.length, 1);
+      const encryptedReport = JSON.parse(await readFile(join(dataRoot, 'objects/runs', reportObjects[0]), 'utf8'));
+      assert.equal(encryptedReport.algorithm, 'AES-GCM');
+      assert.equal(typeof encryptedReport.ciphertext, 'string');
+
       const runId = "store-run-node-standalone";
       const now = new Date().toISOString();
       const saved = await fetch(`${origin}/api/runs`, {
@@ -409,6 +442,12 @@ test(
         .get("set-cookie")
         ?.split(";", 1)[0];
       assert.ok(restartedCookie);
+      const persistedReport = await fetch(`${origin}/api/runs/${generatedRun.runId}`, {
+        headers: { cookie: restartedCookie },
+      });
+      assert.equal(persistedReport.status, 200);
+      assert.deepEqual((await persistedReport.json()).run, JSON.parse(JSON.stringify(cleanReport)),
+        'generated report must remain downloadable after server restart');
       const restored = await fetch(`${origin}/api/runs/${runId}`, {
         headers: { cookie: restartedCookie },
       });

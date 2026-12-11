@@ -14,10 +14,9 @@
   const PROMPT_VERSION = 'xhs-search-industry-rules-v1';
   const TAXONOMY_VERSION = 'xhs-search-taxonomy-v2';
   const RULESET_VERSION = 'xhs-search-sheba-style-v3';
-  const DEFAULT_MODEL = 'gpt-5.4-mini-2026-03-17';
-  const CREDENTIAL_VERSION_HEADER = 'X-OpenAI-Credential-Version';
+  const DEFAULT_MODEL = 'qwen3.7-plus-2026-05-26';
+  const CREDENTIAL_VERSION_HEADER = 'X-Qwen-Credential-Version';
   const MODEL_BATCH_SIZE = 30;
-  const MAX_SEMANTIC_CANDIDATES = 300;
 
   const COMMERCIAL_ENTITY = Object.freeze({
     '自有品牌词': 'own_brand',
@@ -114,7 +113,7 @@
     const enabled = semantic.enabled === true;
     return {
       enabled,
-      provider: enabled ? 'openai' : 'rules',
+      provider: enabled ? 'qwen' : 'rules',
       model: enabled ? DEFAULT_MODEL : '',
       promptVersion: PROMPT_VERSION,
     };
@@ -175,7 +174,7 @@
     return {
       rulesetVersion: RULESET_VERSION,
       taxonomyVersion: TAXONOMY_VERSION,
-      provider: enabled ? 'openai' : 'rules',
+      provider: enabled ? 'qwen' : 'rules',
       model: enabled ? (cleanText(model, 96) || DEFAULT_MODEL) : '',
       promptVersion: PROMPT_VERSION,
     };
@@ -222,7 +221,8 @@
 
   async function classifyRows(optionsValue) {
     const options = isObject(optionsValue) ? optionsValue : {};
-    const rows = Array.isArray(options.rows) ? options.rows.filter(isObject) : [];
+    const inputRows = Array.isArray(options.rows) ? options.rows.filter(isObject) : [];
+    const rows = [...new Map(inputRows.map(row => [normalizedKeyword(row.keyword), row])).values()];
     const profileId = cleanText(options.profileId, 96) || 'cross-industry-generic-v1';
     const scopeKey = cleanText(options.scopeKey, 160) || '*';
     const storeClassification = isObject(options.storeClassification)
@@ -250,9 +250,14 @@
         keyword: row.keyword, scopeKey, config: automaticConfig, semantic,
         ruleCandidate: candidate,
       });
-      const archived = options.force === true ? null : exactArchiveEntry(
+      let archived = options.force === true ? null : exactArchiveEntry(
         options.archive, cacheKey, row.keyword, scopeKey, options.preferFrozenArchive === true
       );
+      const previous = exactArchiveEntry(options.archive, cacheKey, row.keyword, scopeKey, true);
+      if (previous && ['override', 'manual'].includes(previous.effective && previous.effective.source)) archived = previous;
+      if (archived && options.retryUnfinished && shouldAskQwen(row, effectiveRule, semantic) &&
+          !['override', 'manual'].includes(archived.effective && archived.effective.source) &&
+          (archived.pendingReclassification || !['qwen', 'hybrid'].includes(archived.automatic && archived.automatic.source))) archived = null;
       return {
         index,
         row,
@@ -262,23 +267,56 @@
         candidate,
         cacheKey,
         archived,
+        previous,
         itemId: stableItemId(cacheKey, index),
       };
     });
     const semanticCandidates = plans.filter((plan) => !plan.archived &&
       shouldAskQwen(plan.row, plan.effectiveRule, semantic));
-    const pending = semanticCandidates.slice(0, MAX_SEMANTIC_CANDIDATES);
-    const deferredCount = semanticCandidates.length - pending.length;
+    const pending = semanticCandidates;
+    const deferredCount = 0;
     const qwenResults = new Map();
     let model = cleanText(options.archive && options.archive.engine && options.archive.engine.model, 96) ||
       DEFAULT_MODEL;
     let modelErrorCode = '';
     let classifiedCount = 0;
+    let attemptedCount = 0;
+    let checkpointedCount = 0;
     let credentialVersion = '';
     const fetchImpl = options.fetchImpl || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
+    const sleep = options.sleepImpl || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    const terminalError = code => /AUTH|CONFIG|KEY|CREDENTIAL|SESSION|FORBIDDEN/.test(code);
+    const checkCancelled = () => {
+      if (options.signal && options.signal.aborted) {
+        const error = new Error('CLASSIFICATION_CANCELLED'); error.name = 'AbortError'; throw error;
+      }
+    };
+    async function fetchBatch(headers, requestPayload) {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          checkCancelled();
+          const response = await fetchImpl(options.endpoint || ENDPOINT, {
+            method: 'POST', credentials: 'same-origin', headers,
+            body: JSON.stringify(requestPayload), signal: options.signal,
+          });
+          const payload = await responseJson(response);
+          checkCancelled();
+          const code = cleanText(payload && payload.error && payload.error.code, 64);
+          if (attempt < 2 && (response.status === 429 || response.status >= 500) && !terminalError(code)) {
+            await sleep(500 * Math.pow(2, attempt)); continue;
+          }
+          return { response, payload };
+        } catch (error) {
+          if (attempt >= 2 || options.signal && options.signal.aborted) throw error;
+          await sleep(500 * Math.pow(2, attempt));
+        }
+      }
+    }
     if (pending.length && fetchImpl) {
       for (let offset = 0; offset < pending.length; offset += MODEL_BATCH_SIZE) {
+        checkCancelled();
         const batch = pending.slice(offset, offset + MODEL_BATCH_SIZE);
+        attemptedCount += batch.length;
         const requestId = 'search-classification-' + Date.now().toString(36) + '-' +
           offset.toString(36);
         const requestPayload = {
@@ -301,12 +339,7 @@
         try {
           const headers = { 'Content-Type': 'application/json' };
           if (credentialVersion) headers[CREDENTIAL_VERSION_HEADER] = credentialVersion;
-          const response = await fetchImpl(options.endpoint || ENDPOINT, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers,
-            body: JSON.stringify(requestPayload),
-          });
+          const { response, payload } = await fetchBatch(headers, requestPayload);
           const responseCredentialVersion = cleanText(
             response && response.headers && response.headers.get(CREDENTIAL_VERSION_HEADER), 64
           );
@@ -325,7 +358,6 @@
           if (!credentialVersion && responseCredentialVersionValid) {
             credentialVersion = responseCredentialVersion;
           }
-          const payload = await responseJson(response);
           const responseErrorCode = cleanText(payload && payload.error && payload.error.code, 64);
           if (credentialChanged || responseErrorCode === 'MODEL_CREDENTIAL_CHANGED') {
             modelErrorCode = 'MODEL_CREDENTIAL_CHANGED';
@@ -340,7 +372,7 @@
             batch.forEach((plan) => qwenResults.set(plan.itemId, {
               status: 'abstained', errorCode: modelErrorCode,
             }));
-            if (firstCredentialVersionMissing) {
+            if (firstCredentialVersionMissing || [400, 401, 403, 409].includes(response.status) || terminalError(modelErrorCode)) {
               pending.slice(offset + batch.length).forEach((plan) => qwenResults.set(plan.itemId, {
                 status: 'abstained', errorCode: modelErrorCode,
               }));
@@ -361,11 +393,18 @@
             }));
             break;
           }
-        } catch {
+        } catch (error) {
+          checkCancelled();
           modelErrorCode = 'MODEL_UPSTREAM_UNAVAILABLE';
           batch.forEach((plan) => qwenResults.set(plan.itemId, {
             status: 'abstained', errorCode: modelErrorCode,
           }));
+        } finally {
+          if (typeof options.onProgress === 'function' && classifiedCount > checkpointedCount &&
+              !(options.signal && options.signal.aborted)) {
+            checkpointedCount = classifiedCount;
+            await options.onProgress(buildResult());
+          }
         }
       }
     } else if (pending.length) {
@@ -378,27 +417,23 @@
       modelErrorCode = 'MODEL_CANDIDATE_BUDGET_REACHED';
     }
 
+    function buildResult() {
     const entries = [];
     const classifiedRows = plans.map((plan) => {
       if (plan.archived) {
-        const automatic = core.normalizeRuleClassification(plan.archived.automatic);
-        const effective = core.resolveClassification({
-          keyword: plan.row.keyword,
-          scopeKey,
-          config,
-          heuristic: automatic,
-        });
-        entries.push(core.createArchiveEntry({
-          keyword: plan.row.keyword,
-          scopeKey,
-          cacheKey: plan.cacheKey,
-          automatic,
-          effective,
-          appliedOverrideId: effective.appliedOverrideId,
-        }));
+        const effective = plan.effectiveRule.source === 'override'
+          ? plan.effectiveRule : plan.archived.effective;
+        entries.push({ ...plan.archived, effective,
+          appliedOverrideId: effective.appliedOverrideId || plan.archived.appliedOverrideId || null });
         return rowWithClassification(plan.row, effective, config.profileId);
       }
       const qwen = qwenResults.get(plan.itemId);
+      if (plan.previous && (!qwen || qwen.status !== 'classified') &&
+          shouldAskQwen(plan.row, plan.effectiveRule, semantic)) {
+        entries.push({ ...plan.previous, cacheKey: plan.cacheKey, pendingReclassification: true,
+          configRevision: plan.previous.configRevision || options.archive.configRevision });
+        return rowWithClassification(plan.row, plan.previous.effective, config.profileId);
+      }
       const automatic = qwen
         ? core.resolveClassification({
           keyword: plan.row.keyword, scopeKey, config: automaticConfig,
@@ -429,25 +464,30 @@
         : 'rules_only'
       : classifiedCount === semanticCandidates.length
         ? 'complete'
-        : classifiedCount > 0
+        : classifiedCount > 0 || plans.some(plan => plan.archived && ['qwen', 'hybrid'].includes(plan.archived.automatic && plan.archived.automatic.source))
           ? 'partial'
           : 'rules_only';
     return {
-      rows: classifiedRows,
+      rows: inputRows.map(row => {
+        const classified = classifiedRows.find(item => normalizedKeyword(item.keyword) === normalizedKeyword(row.keyword));
+        return rowWithClassification(row, classified.classificationV2, config.profileId);
+      }),
       archive: createArchive(status, config, entries, model, {
         candidateCount: semanticCandidates.length,
-        attemptedCount: pending.length,
+        attemptedCount,
         classifiedCount,
         deferredCount,
         errorCode: modelErrorCode,
       }, semantic),
       config,
       pendingCount: semanticCandidates.length,
-      attemptedCount: pending.length,
+      attemptedCount,
       deferredCount,
       classifiedCount,
       modelErrorCode,
     };
+    }
+    return buildResult();
   }
 
   return Object.freeze({

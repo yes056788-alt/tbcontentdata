@@ -33,7 +33,7 @@ assert.match(background, /frameIds: \[frame\.frameId\]/);
 assert.match(background, /settingsRecovery && role === 'settings'/);
 assert.match(background, /preferredFrameId: readyFrame\.frameId/);
 assert.match(background, /typeof window\.__ghFetchChannelDiagnosis === 'function'/);
-assert.match(fallbackFlow, /clickGuangheMenuItem\(tabId, '内容数据', 15000\)/);
+assert.match(fallbackFlow, /clickGuangheMenuItem\(tabId, '内容数据', 15000, 'menu', '资产总览'\)/);
 assert.match(fallbackFlow, /clickGuangheMenuItem\(tabId, '资产总览', 15000\)/);
 assert.match(fallbackFlow, /waitForGuangheAssetOverview\(tabId, 30000\)/);
 assert.match(fallbackFlow, /runGuangheCollectorOnTab\([\s\S]*?'淘宝光合（设置→内容数据→资产总览）'[\s\S]*?options[\s\S]*?\)/);

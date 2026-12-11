@@ -176,6 +176,27 @@ test('background one-click report runs selected XHS sources, creates a gated ana
   assert.match(reportSource, /taskOwnedTabIds:\s*options\s*&&\s*options\.taskOwnedTabIds/);
 });
 
+test('runXhsAnalysisTask refuses truncated detail archives before replacing saved data', async () => {
+  let checks = 0;
+  const harness = createRunXhsHarness({
+    collections: { pgy: { status: 'complete' } },
+    metrics: {
+      assertSnapshotWithinLimit() {
+        if (++checks === 1) throw Object.assign(new Error('large snapshot'), { code: 'XHS_SNAPSHOT_SIZE_LIMIT' });
+      },
+      createXhsAnalysisArchiveBundle(snapshot) {
+        return { snapshot: { ...snapshot, detailArchive: { complete: false } }, chunks: {} };
+      },
+      analysisDetailKeys() { return []; },
+    },
+  });
+  await assert.rejects(harness.run({
+    storeId: 'fixture-store', platforms: ['pgy'], dateRange: { from: '2030-01-01', to: '2030-01-07' },
+  }), { code: 'XHS_ARCHIVE_CAPACITY_EXCEEDED' });
+  assert.equal(harness.storageWrites.length, 0);
+  assert.equal(harness.storageRemovals.length, 0);
+});
+
 test('runXhsAnalysisTask waits for all three sources before analysis', async () => {
   const collectionReady = deferred();
   const collections = {
@@ -750,8 +771,8 @@ test('background does not read, write, or pass legacy store identity bindings', 
     dateRange: { from: '2033-03-01', to: '2033-03-31', timezone: 'Asia/Shanghai' },
   });
 
-  assert.equal(harness.storageReads.length, 1,
-    'the previous compact snapshot is read only to remove stale detail shards');
+  assert.equal(harness.storageReads.length, 2,
+    'read only the store classification default and the prior snapshot for stale shard cleanup');
   assert.ok(harness.storageWrites.some((value) => value.xhsAnalysisSnapshotV1));
   assert.equal(Object.hasOwn(harness.analysisInputs[0], 'accountBindings'), false);
   assert.equal(Object.hasOwn(harness.analysisInputs[0], 'bindingIssues'), false);
