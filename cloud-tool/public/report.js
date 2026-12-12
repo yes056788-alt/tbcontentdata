@@ -1140,6 +1140,7 @@
     const groups = [
       ['industryCategory', '行业浏览人群资产'], ['industryCategoryPurchase', '行业购买人群资产'],
       ['store', '全店浏览人群资产'], ['storePurchase', '店铺购买人群资产'], ['tt', '店铺内容人群资产'],
+      ['xhs', '小红书内容人群资产'], ['xhsVisit', '小红书进店人群'],
     ].map(([role, fallback]) => [role, dmpPackageName(byRole.get(role), fallback)]);
     const windowNote = groups.some(([, name]) => /15\s*[日天]/.test(String(name).normalize('NFKC')))
       ? '<p>本次含 15 日人群包。各项按所列人群包的周期计算，跨周期比值仅供参考。</p>' : '';
@@ -1171,14 +1172,16 @@
       .dmp-gap{background:var(--accent);color:white;border-radius:8px;padding:7px 4px;font-size:12px}
       .dmp-channel,.dmp-formula{display:grid;align-content:center;gap:9px;text-align:center}.dmp-content-channel{background:var(--accent);color:white;padding:9px;border-radius:5px}.dmp-content-channel strong{color:white}
       .dmp-channel-line{display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:5px}.dmp-channel-line small{color:#526478}
-      .dmp-quality-scroll{min-width:0;overflow-x:auto}.dmp-quality-table{width:100%;min-width:540px;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+      .dmp-quality-scroll{min-width:0;overflow-x:auto}.dmp-quality-table{width:100%;min-width:660px;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
       .dmp-quality-table :is(th,td){border:1px solid var(--line);padding:7px 6px;text-align:center;white-space:normal}.dmp-quality-table thead th,.dmp-quality-table tfoot{background:var(--tint)}
       .dmp-quality-table :is(th,td):nth-child(3),.dmp-quality-table :is(th,td):nth-child(5){border-left:2px solid #849cbb}
       .dmp-quality-table .dmp-rate{display:block;border-left:2px solid var(--series);text-align:left;padding-left:5px;background:linear-gradient(90deg,color-mix(in srgb,var(--series) 20%,white) var(--share),transparent var(--share))}
       .dmp-quality-table tfoot{font-weight:700;color:var(--accent)}.dmp-formula b{font-size:20px;color:var(--accent)}.dmp-formula span{display:block}
       .dmp-sheet .dmp-takeaway{margin-top:14px;padding:9px 12px;background:var(--tint);border-left:3px solid var(--accent);font-weight:600}
       .dmp-age-card{min-width:0}.dmp-age-card .dmp-tag-section{margin:0;border-radius:14px;overflow:hidden}.dmp-age-card .dmp-tag-heading{background:var(--tint)}
-      .dmp-age-card .dmp-table{min-width:800px}.dmp-age-card .dmp-table :is(td,th):first-child{width:82px}.dmp-age-card .dmp-cell-content{align-items:flex-start;flex-direction:column;gap:2px}
+      .dmp-age-card .dmp-table{min-width:740px}.dmp-age-card .dmp-table :is(td,th){padding:4px 6px;line-height:1.2}.dmp-age-card .dmp-table :is(td,th):first-child{width:68px}
+      .dmp-age-card .dmp-data-cell{height:34px}.dmp-age-card .dmp-cell-content{align-items:flex-start;flex-direction:column;gap:1px}.dmp-age-card .dmp-cell-content strong{font-size:12px}
+      .dmp-age-card .dmp-cell-content span{white-space:normal}.dmp-age-card .dmp-cell-fill{inset:3px auto 3px 3px}
       @media print{.dmp-age-card .dmp-table{min-width:0}.dmp-age-card .dmp-table-wrap{overflow:visible}}
       @media(max-width:850px){.dmp-asset-layout,.dmp-quality-layout{grid-template-columns:minmax(0,1fr)}}
       @media(max-width:500px){.dmp-flow{grid-template-columns:minmax(0,1fr) 75px minmax(0,1fr);font-size:12px;gap:4px}.dmp-node{padding:8px 2px}.dmp-node strong{font-size:15px}}
@@ -1234,7 +1237,7 @@
     }).join('') + '</tr>').join('');
     const scores = profiles.map(({ score }) => '<td>' + scoreText(score) + '</td>').join('');
     return styles + '<div class="dmp-diagnosis">' + assets +
-      '<section class="dmp-sheet"><h3>五类人群资产购买力层级对比（占比）</h3><div class="dmp-quality-layout">' +
+      '<section class="dmp-sheet"><h3>七类人群资产购买力层级对比（占比）</h3><div class="dmp-quality-layout">' +
       '<div class="dmp-quality-scroll"><table class="dmp-quality-table"><thead><tr><th scope="col">购买力层级</th>' + headers +
       '</tr></thead><tbody>' + shareRows + '</tbody><tfoot><tr><th scope="row">质量分 L45/L12</th>' + scores + '</tr></tfoot></table></div>' +
       '<aside class="dmp-formula"><h4>质量分计算逻辑</h4><b>L45 ÷ L12</b><span>L45 = L4 + L5 人群占比</span>' +
@@ -1266,7 +1269,7 @@
           subtitle + '</span></div><b>' +
           escapeHtml(result ? formatDmpCount(crowd.coverage) : '—') + '</b></div>';
       }).join('') + '</div></section>' + warningMarkup + renderDmpAssetDiagnosis(byRole) +
-      renderDmpTag('consumer', '消费能力等级') + '<div class="dmp-diagnosis"><div class="dmp-age-card">' +
+      '<div class="dmp-diagnosis"><div class="dmp-age-card">' +
       renderDmpTag('age', '年龄分布 · 七类人群对比') + '</div></div></div>';
   }
 
